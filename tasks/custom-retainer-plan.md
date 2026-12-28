@@ -1,6 +1,6 @@
 # Custom retainer terms (month to month + any cadence)
 
-Created 2026-12-29. Owner: Jack, for Gage. Branch: feat/custom-retainer-terms. NOT deployed.
+Created 2026-12-29. Owner: Jack, for Gage. DEPLOYED 2026-12-29 (dpl_Hb7CePNTnU74HfsKg8qH7Qf3Npsr), migration 0066 applied.
 
 Gage: "for management we need a retainer that is month to month and has no wording of onetime payment
 or 90 day sprint ... No end date, we will only end if client gives us notice according to clause."
@@ -28,7 +28,7 @@ or 90 day sprint ... No end date, we will only end if client gives us notice acc
 - [x] 5 Shared PDF input (receipt PDF was printing the wrong terms)
 - [x] 6 Builder UI, client page, detail panel; polish + harden
 - [x] 7 Staff review, Gate 5 security, Gate 6 data
-- [ ] 8 Jack's go: migrate, deploy, verify
+- [x] 8 Jack's go: migrate, deploy, verify
 
 ## Outcome (2026-12-29)
 - Proofs: scripts/prove-retainer-terms.ts 88/88; scripts/stripe-test/prove-retainer.ts 21/21 on Test Clocks
