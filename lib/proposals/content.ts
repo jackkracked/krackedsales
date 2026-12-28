@@ -221,6 +221,19 @@ The Client represents and warrants that they are authorized to execute this paym
   },
 };
 
+/** Rich text as plain lines, for places that can't render markdown (emails, the internal panel). */
+export function markdownToPlain(md: string): string {
+  return md
+    .replace(/\[([^\]]+)\]\([^)\s]+\)/g, "$1")
+    .replace(/^#{1,6}\s+/gm, "")
+    .replace(/^(-{3,}|\*{3,}|_{3,})$/gm, "")
+    .replace(/^[ \t]*[-*][ \t]+/gm, "• ")
+    .replace(/\*\*([^*]+)\*\*/g, "$1")
+    .replace(/\*([^*\n]+)\*/g, "$1")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+}
+
 export function defaultContentFor(type: "management" | "project"): ProposalContent {
   return type === "management" ? MANAGEMENT_DEFAULTS : PROJECT_DEFAULTS;
 }

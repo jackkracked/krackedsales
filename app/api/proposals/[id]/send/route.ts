@@ -8,6 +8,8 @@ import { postToSalesChannel } from "@/lib/proposals/slack-notify";
 import { sendProposalLinkEmail, sendRenderedEmail } from "@/lib/email/resend";
 import { renderTransactional } from "@/lib/reminders/transactional";
 import { logActivity } from "@/lib/activity/logger";
+import { markdownToPlain } from "@/lib/proposals/content";
+import { isRetainerRow } from "@/lib/proposals/retainer-fulfillment";
 
 export const dynamic = "force-dynamic";
 
@@ -26,6 +28,11 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
     alertName = proposal.contactName;
     if (proposal.status !== "draft") {
       return NextResponse.json({ error: "Proposal already sent" }, { status: 400 });
+    }
+
+    // The scope is the deal. A custom retainer has no package to fall back on.
+    if (isRetainerRow(proposal) && !proposal.serviceDescription?.trim()) {
+      return NextResponse.json({ error: "Write what's included before sending this proposal." }, { status: 400 });
     }
 
     // Use override email if provided, fall back to contact email
@@ -121,7 +128,7 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
           title: proposal.title,
           totalAmount: proposal.totalAmount,
           currency: proposal.currency,
-          serviceDescription: proposal.serviceDescription,
+          serviceDescription: isRetainerRow(proposal) ? markdownToPlain(proposal.serviceDescription ?? "") : proposal.serviceDescription,
           ccEmails: ccList,
           token: proposal.token,
           type: proposal.type,

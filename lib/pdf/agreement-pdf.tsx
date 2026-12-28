@@ -9,7 +9,7 @@ import {
   StyleSheet,
 } from "@react-pdf/renderer";
 import { format } from "date-fns";
-import { priceSuffix, discountInfo, discountSentence, clientSentence, fullTermTotal, termMultiplier, managementSchedule, billingAnchor, isRetainer, paymentMethodLabel, deliverablePeriod, fmtDay, type BillingTerms } from "@/lib/proposals/billing";
+import { priceSuffix, discountInfo, discountSentence, clientSentence, fullTermTotal, termMultiplier, managementSchedule, billingAnchor, isRetainer, paymentMethodLabel, fmtDay, type BillingTerms } from "@/lib/proposals/billing";
 import type { Deliverables, DeliverableGroup } from "@/lib/proposals/content";
 
 const LOGO_PATH = path.join(process.cwd(), "public", "kracked-logo.png");
@@ -324,6 +324,14 @@ function MarkdownSection({ content }: { content: string }) {
       continue;
     }
 
+    // Headings from the rich-text editor
+    const heading = trimmed.match(/^#{1,6}\s+(.*)$/);
+    if (heading) {
+      elements.push(<Text key={key++} style={s.sectionTitle}>{heading[1].replace(/\*\*/g, "")}</Text>);
+      i++;
+      continue;
+    }
+
     // Bullet point
     if (trimmed.startsWith("- ") || trimmed.startsWith("• ") || trimmed.startsWith("* ")) {
       const text = trimmed.slice(2);
@@ -368,8 +376,7 @@ function hasDeliverableItems(d?: Deliverables | null): d is Deliverables {
   return !!d && Array.isArray(d.items) && d.items.length > 0;
 }
 
-function DeliverablesSection({ deliverables, period }: { deliverables: Deliverables; period?: string | null }) {
-  const suffix = period ? ` ${period}` : "";
+function DeliverablesSection({ deliverables }: { deliverables: Deliverables }) {
   const emails = deliverables.emails ?? 0;
   const popUps = deliverables.popUps ?? 0;
   const hasCounts = emails > 0 || popUps > 0;
@@ -392,7 +399,7 @@ function DeliverablesSection({ deliverables, period }: { deliverables: Deliverab
             <View style={s.dlvCountStat}>
               <Text style={s.dlvCountValue}>{emails}</Text>
               <Text style={s.dlvCountLabel}>
-                {emails === 1 ? "Email campaign / flow" : "Email campaigns + flows"}{suffix}
+                {emails === 1 ? "Email campaign / flow" : "Email campaigns + flows"}
               </Text>
             </View>
           )}
@@ -400,7 +407,7 @@ function DeliverablesSection({ deliverables, period }: { deliverables: Deliverab
             <View style={s.dlvCountStat}>
               <Text style={s.dlvCountValue}>{popUps}</Text>
               <Text style={s.dlvCountLabel}>
-                {popUps === 1 ? "Pop-up redesign" : "Pop-up redesigns"}{suffix}
+                {popUps === 1 ? "Pop-up redesign" : "Pop-up redesigns"}
               </Text>
             </View>
           )}
@@ -592,11 +599,21 @@ export function AgreementPdf({ proposal }: { proposal: ProposalForPdf }) {
           </>
         )}
 
+        {/* A custom retainer's deliverables, exactly as the rep wrote them. */}
+        {isRetainer(proposal as BillingTerms) && !!proposal.serviceDescription?.trim() && (
+          <MarkdownSection
+            // The PDF parser knows bold, bullets and headings; links and italics print as plain text.
+            content={proposal.serviceDescription
+              .replace(/\[([^\]]+)\]\([^)\s]+\)/g, "$1")
+              .replace(/(^|[^*])\*([^*\s][^*\n]*)\*(?!\*)/gm, "$1$2")}
+          />
+        )}
+
         {/* Structured, line-by-line deliverables (counts + grouped items) — shown when populated,
             supplementing the scope prose (e.g. package proposals). */}
-        {hasDeliverableItems(proposal.deliverables) && (
+        {!isRetainer(proposal as BillingTerms) && hasDeliverableItems(proposal.deliverables) && (
           <View style={{ paddingLeft: 10, marginBottom: 6 }}>
-            <DeliverablesSection deliverables={proposal.deliverables} period={deliverablePeriod(proposal as BillingTerms)} />
+            <DeliverablesSection deliverables={proposal.deliverables} />
           </View>
         )}
 

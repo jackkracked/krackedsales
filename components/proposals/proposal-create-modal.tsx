@@ -6,7 +6,8 @@ import {
   Repeat, CalendarClock, Layers, Wallet, ArrowRight, Zap, CreditCard, Package, Mail,
 } from "lucide-react";
 import { PACKAGE_TIERS, termPriceOf } from "@/lib/packages/catalog";
-import type { Deliverables, DeliverableItem } from "@/lib/proposals/content";
+import { markdownToPlain, type Deliverables, type DeliverableItem } from "@/lib/proposals/content";
+import { RichTextEditor } from "@/components/proposals/rich-text-editor";
 import { motion, AnimatePresence, useMotionValue, useTransform, animate, useReducedMotion } from "motion/react";
 import { createPortal } from "react-dom";
 import { cn } from "@/lib/utils/cn";
@@ -20,7 +21,7 @@ const SPRING_SELECT = { type: "spring" as const, duration: 0.4, bounce: 0.16 };
 const SPRING_PILL = { type: "spring" as const, duration: 0.38, bounce: 0.14 };
 import {
   fmtMoney, clientSentence, periodPhrase, cadencePhrase, priceSuffix, amountBlockLabel, fmtDay,
-  fullTermTotal, signupCharge, discountInfo, firstPaymentDiscount, deliverablePeriod, isMonthToMonth, type BillingTerms,
+  fullTermTotal, signupCharge, discountInfo, firstPaymentDiscount, billingPeriodLabel, isMonthToMonth, type BillingTerms,
 } from "@/lib/proposals/billing";
 
 function toTitleCase(str: string): string {
@@ -61,6 +62,7 @@ interface FormState {
   extras: string[];        // value stack: included calendar/calls/Slack etc. (client-facing)
   extraInput: string;      // in-progress custom value-stack line
   scopeNotes: string;
+  retainerScope: string;   // custom retainer: what's included, written freely (markdown)
   // Price
   totalAmount: string;       // the FULL price the user enters (pre-discount)
   currency: string;
@@ -198,11 +200,6 @@ function newCustomFlow(): CustomFlow {
   return { id: Math.random().toString(36).slice(2), name: "", count: 1, type: "email" };
 }
 
-/** The period the deliverable counts cover: "over 90 days", "per month", "per 2 weeks". */
-function periodOf(form: FormState): string {
-  return deliverablePeriod(termsOf(form)) ?? "over 90 days";
-}
-
 /** The form as billing terms, so every preview is worded by the code that words the real thing. */
 function termsOf(form: FormState): BillingTerms {
   const retainer = retainerOf(form);
@@ -231,13 +228,13 @@ function termsOf(form: FormState): BillingTerms {
 }
 
 function compileScope(form: FormState): string {
+  if (retainerOf(form)) return form.retainerScope.trim();
   if (form.type === "management") {
     const lines: string[] = [];
-    const per = retainerOf(form) ? ` ${periodOf(form)}` : "";
-    if (parseInt(form.emailCampaigns) > 0) lines.push(`Emails (campaigns + flows): ${form.emailCampaigns}${per}`);
-    if (parseInt(form.smsCampaigns) > 0) lines.push(`SMS Campaigns: ${form.smsCampaigns}${per}`);
-    if (parseInt(form.flowEmails) > 0) lines.push(`Flow Emails: ${form.flowEmails}${per}`);
-    if (parseInt(form.popUps) > 0) lines.push(`Pop-up redesigns: ${form.popUps}${per}`);
+    if (parseInt(form.emailCampaigns) > 0) lines.push(`Emails (campaigns + flows): ${form.emailCampaigns}`);
+    if (parseInt(form.smsCampaigns) > 0) lines.push(`SMS Campaigns: ${form.smsCampaigns}`);
+    if (parseInt(form.flowEmails) > 0) lines.push(`Flow Emails: ${form.flowEmails}`);
+    if (parseInt(form.popUps) > 0) lines.push(`Pop-up redesigns: ${form.popUps}`);
     form.extras.forEach(e => { if (e.trim()) lines.push(e.trim()); });
     if (form.scopeNotes) lines.push(form.scopeNotes);
     return lines.join("\n");
@@ -267,6 +264,7 @@ function compileScope(form: FormState): string {
  *  and editable inline before send). Management pulls from the package + value stack; project
  *  from the selected/custom flows. Returns null when there's nothing to itemise. */
 function buildDeliverables(form: FormState): Deliverables | null {
+  if (retainerOf(form)) return null; // written freely, see compileScope
   if (form.type === "management") {
     const pkg = PACKAGE_TIERS.find((p) => p.id === form.selectedPackageId);
     const included = new Set(pkg?.included ?? []);
@@ -314,6 +312,7 @@ function buildDeliverables(form: FormState): Deliverables | null {
 
 /** A short, plain summary line of what's included, for the reveal. */
 function scopeSummary(form: FormState): string {
+  if (retainerOf(form)) return form.retainerScope.trim() ? "As written" : "Not written yet";
   if (form.type === "management") {
     const parts: string[] = [];
     const e = parseInt(form.emailCampaigns) || 0;
@@ -324,7 +323,7 @@ function scopeSummary(form: FormState): string {
     if (s) parts.push(`${s} SMS`);
     if (f) parts.push(`${f} flow email${f > 1 ? "s" : ""}`);
     if (p) parts.push(`${p} pop-up${p > 1 ? "s" : ""}`);
-    return parts.length ? `${parts.join(" · ")} ${periodOf(form)}` : "Retention management";
+    return parts.length ? `${parts.join(" · ")} over 90 days` : "Retention management";
   }
   const flowCount =
     Object.values(form.selectedFlows).filter(n => n > 0).length +
@@ -342,7 +341,7 @@ function amountLabel(form: FormState): string {
   if (form.type === "project") return "Project price";
   const retainer = retainerOf(form);
   if (retainer?.payments === 1) return "Total price";
-  if (retainer) return `Amount ${periodOf(form)}`;
+  if (retainer) return `Amount ${billingPeriodLabel(termsOf(form))}`;
   // 90-Day Management: the price entered is the MONTHLY retainer, billed across the 90-day term.
   return "Amount per month";
 }
@@ -753,6 +752,7 @@ export function ProposalCreateModal({ onClose, onCreated }: ProposalCreateModalP
     extras: [],
     extraInput: "",
     scopeNotes: "",
+    retainerScope: "",
     totalAmount: "",
     currency: "USD",
     discountType: "percent",
@@ -973,6 +973,11 @@ export function ProposalCreateModal({ onClose, onCreated }: ProposalCreateModalP
 
   async function handleSubmit(send: boolean) {
     if (!form.contact) return;
+    // Checked before saving, so a refused send never leaves a stray draft behind.
+    if (send && retainer && !form.retainerScope.trim()) {
+      setError("Write what's included on the Scope step first, or save this as a draft and write it there.");
+      return;
+    }
     setSubmitting(true);
     setSubmitAction(send ? "send" : "draft");
     setError("");
@@ -1149,7 +1154,16 @@ export function ProposalCreateModal({ onClose, onCreated }: ProposalCreateModalP
                       />
 
                       {/* Package picker — 2 / 2 / 1 grid. Selecting one pre-fills the fields + value stack. */}
-                      {form.plan === "ninety" && <div>
+                      {form.plan === "custom" && (
+                        <div>
+                          <p className="text-xs font-medium text-foreground mb-2">What&apos;s included</p>
+                          <RichTextEditor value={form.retainerScope} onChange={(md) => set("retainerScope", md)} ariaLabel="What's included" className="[&_.rte-content]:!min-h-[260px]" />
+                          <p className="mt-2 text-[11px] text-muted-foreground">This goes on the proposal exactly as you write it. You can also save a draft and write it there.</p>
+                        </div>
+                      )}
+
+                      {form.plan === "ninety" && <>
+                      <div>
                         <label className="flex items-center gap-1.5 text-xs font-medium text-foreground mb-2"><Package className="w-3.5 h-3.5 text-muted-foreground" /> Package <span className="text-muted-foreground font-normal">(pre-fills everything, still editable)</span></label>
                         <div className="grid grid-cols-2 gap-2">
                           {PACKAGE_TIERS.map(pkg => {
@@ -1177,11 +1191,11 @@ export function ProposalCreateModal({ onClose, onCreated }: ProposalCreateModalP
                             );
                           })}
                         </div>
-                      </div>}
+                      </div>
 
                       {/* Deliverables — the two headline counts (over the 90-day term). Pre-filled by the package. */}
                       <motion.div key={form.selectedPackageId || "none"} initial={reduce ? false : { opacity: 0.4 }} animate={{ opacity: 1 }} transition={{ duration: 0.28, ease: EASE_OUT }}>
-                        <label className="block text-xs font-medium text-foreground mb-2">Deliverables <span className="text-muted-foreground font-normal">({periodOf(form)})</span></label>
+                        <label className="block text-xs font-medium text-foreground mb-2">Deliverables <span className="text-muted-foreground font-normal">(over 90 days)</span></label>
                         <div className="grid grid-cols-2 gap-2.5">
                           {([{ key: "emailCampaigns", label: "Emails (campaigns + flows)" }, { key: "popUps", label: "Pop-up redesigns" }] as const).map(({ key, label }) => (
                             <div key={key}>
@@ -1212,7 +1226,7 @@ export function ProposalCreateModal({ onClose, onCreated }: ProposalCreateModalP
                             ))}
                           </AnimatePresence>
                           {form.extras.length === 0 && (
-                            <p className="px-2.5 py-2 text-[12px] text-muted-foreground">{form.plan === "custom" ? "Add what's included below." : "Pick a package, or add what's included below."}</p>
+                            <p className="px-2.5 py-2 text-[12px] text-muted-foreground">Pick a package, or add what&apos;s included below.</p>
                           )}
                           <div className="flex items-center gap-2 px-2.5 py-1.5 border-t border-border/50 mt-0.5">
                             <Plus className="w-3.5 h-3.5 text-muted-foreground shrink-0" />
@@ -1225,6 +1239,7 @@ export function ProposalCreateModal({ onClose, onCreated }: ProposalCreateModalP
                           </div>
                         </div>
                       </div>
+                      </>}
                     </div>
                   ) : (
                     <div className="space-y-4">
@@ -1643,7 +1658,8 @@ function LiveSummary({ form, billedTotal, previewTerms, reduce }: {
 
   const rebillLabel = form.autoRebillMode === "monthly" ? "then monthly" : form.autoRebillMode === "full90" ? "then re-bills 90 days" : "then stops";
   const e = num(form.emailCampaigns), s = num(form.smsCampaigns), f = num(form.flowEmails), pu = num(form.popUps);
-  const hasDeliverables = !!(e || s || f || pu || form.extras.length);
+  const writtenScope = retainer ? markdownToPlain(form.retainerScope) : "";
+  const hasDeliverables = !retainer && !!(e || s || f || pu || form.extras.length);
 
   return (
     <motion.div key={form.contact?.id ?? "empty"} initial={reduce ? false : { opacity: 0 }} animate={{ opacity: 1 }} transition={{ duration: 0.3, ease: EASE_OUT }} className="flex flex-col min-h-full">
@@ -1663,15 +1679,17 @@ function LiveSummary({ form, billedTotal, previewTerms, reduce }: {
 
       {firstName && (
         <>
-          {(pkg || hasDeliverables) && (
-            <Section label={retainer ? `Scope, ${periodOf(form)}` : "Scope"}>
+          {(pkg || hasDeliverables || writtenScope) && (
+            <Section label="Scope">
               {pkg && !pkg.isCustom && (
                 <div className="mb-2">
                   <p className="text-[13px] font-semibold text-foreground leading-tight" style={{ fontFamily: "var(--font-heading)" }}>{pkg.name}</p>
                   <p className="text-[11px] text-muted-foreground">{pkg.tagline}</p>
                 </div>
               )}
-              {hasDeliverables ? (
+              {writtenScope ? (
+                <p className="whitespace-pre-line text-[12px] leading-relaxed text-foreground/80 line-clamp-[12]">{writtenScope}</p>
+              ) : hasDeliverables ? (
                 <div className="space-y-1">
                   {e > 0 && <SummaryLine label="Emails (campaigns + flows)" value={String(e)} />}
                   {s > 0 && <SummaryLine label="SMS campaigns" value={String(s)} />}

@@ -48,3 +48,8 @@ or 90 day sprint ... No end date, we will only end if client gives us notice acc
 1. node scripts/apply-0066-retainer-term-payments.mjs --apply
 2. vercel --prod with a valid team token (never 13:00-13:59 UTC)
 3. Check production: /proposals loads, a client link opens, then push main.
+
+## Follow-up (2026-12-29, Gage): scope is written freely
+Custom retainers have no email/pop-up counts or line lists. The rep writes the scope (markdown in
+service_description) in the builder or on the draft page. Sending is refused while it is empty.
+90-day packages keep their counts. No migration.

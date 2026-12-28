@@ -147,12 +147,9 @@ export function cadencePhrase(interval: string | null | undefined, count: number
   return single[phrase] ?? `every ${phrase}`;
 }
 
-/** The period a retainer's deliverables cover, as printed beside the counts. null for every other
- *  deal, whose counts carry no period. */
-export function deliverablePeriod(p: BillingTerms): string | null {
-  if (!isRetainer(p)) return null;
-  const phrase = periodPhrase(p.billingInterval, p.billingIntervalCount);
-  return p.termPayments === 1 ? `over ${phrase === "month" || phrase === "week" || phrase === "year" ? `one ${phrase}` : phrase}` : `per ${phrase}`;
+/** The period one retainer payment covers: "per month", "per 2 weeks". */
+export function billingPeriodLabel(p: BillingTerms): string {
+  return `per ${periodPhrase(p.billingInterval, p.billingIntervalCount)}`;
 }
 
 /** What the client pays at signup, which is what a receipt must say. */

@@ -6,6 +6,7 @@ const APP_URL = process.env.VERCEL_PROJECT_PRODUCTION_URL
   ? `https://${process.env.VERCEL_PROJECT_PRODUCTION_URL}`
   : "https://kracked-sales.vercel.app";
 // Hardcoded to the stable production domain so it never breaks in email clients
+const escapeHtml = (t: string) => t.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 const LOGO_URL = "https://kracked-sales.vercel.app/kracked-logo.png";
 
 function client() {
@@ -159,8 +160,9 @@ export async function sendProposalLinkEmail(proposal: ProposalEmailData & {
   // Parse serviceDescription into bullet lines, fallback to service type
   const deliverableLines = proposal.serviceDescription
     ? proposal.serviceDescription
-        .split(/\n|•|-/)
-        .map((l) => l.trim())
+        // Per line, dropping a leading bullet. Splitting on every "-" broke "Pop-up" in two.
+        .split("\n")
+        .map((l) => escapeHtml(l.replace(/^\s*[•-]\s*/, "").trim()))
         .filter(Boolean)
     : null;
 

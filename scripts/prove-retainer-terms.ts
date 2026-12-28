@@ -1,9 +1,9 @@
 /** Pure proofs for custom retainers: wording, money, contract clause, end dates, and that no other
  *  deal type moved. Run: ./node_modules/.bin/tsx scripts/prove-retainer-terms.ts */
-import { clientSentence, discountInfo, discountSentence, priceSuffix, amountBlockLabel, fullTermTotal, billingModel, billingAnchor, managementSchedule, termWindow, signupCharge, deliverablePeriod, type BillingTerms } from "../lib/proposals/billing";
+import { clientSentence, discountInfo, discountSentence, priceSuffix, amountBlockLabel, fullTermTotal, billingModel, billingAnchor, managementSchedule, termWindow, signupCharge, billingPeriodLabel, type BillingTerms } from "../lib/proposals/billing";
 import { applyRetainerTerms } from "../lib/proposals/retainer-terms";
 import { retainerTermEnd } from "../lib/proposals/retainer-billing";
-import { MANAGEMENT_DEFAULTS } from "../lib/proposals/content";
+import { MANAGEMENT_DEFAULTS, markdownToPlain } from "../lib/proposals/content";
 
 let n = 0, fails = 0;
 const ok = (name: string, c: boolean, x: unknown = "") => { n++; if (!c) { fails++; console.log("  FAIL ", name, x); } };
@@ -45,7 +45,8 @@ ok("recurring discount shows list and price", discountInfo(recurringDisc)?.listA
 ok("six: total", clientSentence(six).includes("6 payments, $9,000 in total"));
 ok("six + once: total nets the discount", clientSentence({ ...once, termPayments: 6 }).includes("$8,750 in total"));
 ok("single: one payment", clientSentence(single).startsWith("One payment of $9,000 covering 6 months"), clientSentence(single));
-ok("deliverable periods", deliverablePeriod(m2m) === "per month" && deliverablePeriod(biweekly) === "per 2 weeks" && deliverablePeriod(single) === "over 6 months" && deliverablePeriod(mk({ managementOption: "upfront" })) === null);
+ok("price periods", billingPeriodLabel(m2m) === "per month" && billingPeriodLabel(biweekly) === "per 2 weeks");
+ok("markdown to plain", markdownToPlain("## Email\n\n- **Weekly** campaigns, month-to-month\n- *Pop-up* [tests](https://x.co)\n\n---\n\nDone") === "Email\n\n• Weekly campaigns, month-to-month\n• Pop-up tests\n\nDone", JSON.stringify(markdownToPlain("## Email\n\n- **Weekly** campaigns, month-to-month\n- *Pop-up* [tests](https://x.co)\n\n---\n\nDone")));
 
 const end = (d: string, i: "week" | "month" | "year", c: number, k: number) => retainerTermEnd(new Date(d), i, c, k).toISOString();
 ok("end 31 Jan x1 clamps", end("2027-01-31T10:20:30Z", "month", 1, 1) === "2027-02-28T10:20:30.000Z");

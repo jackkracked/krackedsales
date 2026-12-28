@@ -35,7 +35,6 @@ import {
   termMultiplier,
   isRetainer,
   paymentMethodLabel,
-  deliverablePeriod,
   managementSchedule,
   billingAnchor,
   type BillingTerms,
@@ -328,16 +327,16 @@ const DELIVERABLE_GROUPS: { key: DeliverableGroup; label: string }[] = [
   { key: "custom", label: "Additional" },
 ];
 
-function CountStat({ value, label, period }: { value: number; label: string; period?: string | null }) {
+function CountStat({ value, label }: { value: number; label: string }) {
   return (
     <div className="flex items-baseline gap-1.5 rounded-lg border border-foreground/10 bg-foreground/[0.03] px-3 py-1.5">
       <span className="text-base font-bold text-foreground tabular-nums">{value}</span>
-      <span className="text-xs text-foreground/60">{label}{period ? ` ${period}` : ""}</span>
+      <span className="text-xs text-foreground/60">{label}</span>
     </div>
   );
 }
 
-function DeliverablesDisplay({ deliverables, period }: { deliverables: Deliverables; period?: string | null }) {
+function DeliverablesDisplay({ deliverables }: { deliverables: Deliverables }) {
   const emails = deliverables.emails ?? 0;
   const popUps = deliverables.popUps ?? 0;
   const hasCounts = emails > 0 || popUps > 0;
@@ -351,8 +350,8 @@ function DeliverablesDisplay({ deliverables, period }: { deliverables: Deliverab
     <div className="space-y-4">
       {hasCounts && (
         <div className="flex flex-wrap gap-2.5">
-          {emails > 0 && <CountStat value={emails} label={emails === 1 ? "Email campaign / flow" : "Email campaigns + flows"} period={period} />}
-          {popUps > 0 && <CountStat value={popUps} label={popUps === 1 ? "Pop-up redesign" : "Pop-up redesigns"} period={period} />}
+          {emails > 0 && <CountStat value={emails} label={emails === 1 ? "Email campaign / flow" : "Email campaigns + flows"} />}
+          {popUps > 0 && <CountStat value={popUps} label={popUps === 1 ? "Pop-up redesign" : "Pop-up redesigns"} />}
         </div>
       )}
       {populated.map((g) => (
@@ -479,11 +478,9 @@ function CountEditor({ label, value, onChange }: { label: string; value: number;
 function DeliverablesEditor({
   deliverables,
   proposalId,
-  period,
 }: {
   deliverables: Deliverables | null;
   proposalId: string;
-  period?: string | null;
 }) {
   // Local working copy; the server normalizes and re-orders on save, then the query refetch
   // reconciles. We keep edits snappy by mutating locally and autosaving the whole blob.
@@ -559,12 +556,12 @@ function DeliverablesEditor({
       {/* Counts */}
       <div className="flex flex-wrap items-center gap-2.5">
         <CountEditor
-          label={`Email campaigns + flows${period ? ` ${period}` : ""}`}
+          label="Email campaigns + flows"
           value={draft.emails ?? 0}
           onChange={(n) => commit({ ...draft, emails: n || null })}
         />
         <CountEditor
-          label={`Pop-up redesigns${period ? ` ${period}` : ""}`}
+          label="Pop-up redesigns"
           value={draft.popUps ?? 0}
           onChange={(n) => commit({ ...draft, popUps: n || null })}
         />
@@ -1667,14 +1664,11 @@ function InlineEditScope({
 // These edit fields on the per-proposal `content` snapshot. Each writes the WHOLE content
 // object back (server merges/normalizes) so a single field edit never drops the rest.
 
-/** A rich-text (markdown) copy section: renders read-only, reveals an editor on click. */
+/** A rich-text (markdown) copy section on the content snapshot. */
 function ContentMarkdownEditor({
   content,
   field,
-  proposalId,
-  clientName,
-  ariaLabel,
-  fillClientName = false,
+  ...rest
 }: {
   content: ProposalContent;
   field: keyof ProposalContent;
@@ -1683,16 +1677,45 @@ function ContentMarkdownEditor({
   ariaLabel: string;
   fillClientName?: boolean;
 }) {
+  return (
+    <MarkdownEditor
+      {...rest}
+      stored={(content[field] as string) ?? ""}
+      toPatch={(md) => ({ content: { ...content, [field]: md } })}
+    />
+  );
+}
+
+/** Rich text that renders read-only and reveals an editor on click. Autosaves `toPatch(markdown)`. */
+function MarkdownEditor({
+  stored,
+  toPatch,
+  proposalId,
+  clientName = "",
+  ariaLabel,
+  fillClientName = false,
+  emptyLabel,
+}: {
+  stored: string;
+  toPatch: (markdown: string) => Record<string, unknown>;
+  proposalId: string;
+  clientName?: string;
+  ariaLabel: string;
+  fillClientName?: boolean;
+  /** Shown as a visible box when empty, for a section the rep is expected to write. */
+  emptyLabel?: string;
+}) {
   const [editing, setEditing] = useState(false);
-  const [value, setValue] = useState<string>((content[field] as string) ?? "");
+  const [value, setValue] = useState(stored);
   const { schedule, flush } = useAutosave(proposalId);
 
   // Keep local value in sync when a background refetch changes the stored copy while idle.
   useEffect(() => {
-    if (!editing) setValue((content[field] as string) ?? "");
-  }, [content, field, editing]);
+    if (!editing) setValue(stored);
+  }, [stored, editing]);
 
   const rendered = fillClientName ? fillClient(value, clientName) : value;
+  const promptToWrite = !!emptyLabel && !value.trim();
 
   if (editing) {
     return (
@@ -1702,7 +1725,7 @@ function ContentMarkdownEditor({
           ariaLabel={ariaLabel}
           onChange={(md) => {
             setValue(md);
-            schedule({ content: { ...content, [field]: md } });
+            schedule(toPatch(md));
           }}
         />
         <div className="mt-1.5 flex items-center justify-between">
@@ -1730,9 +1753,14 @@ function ContentMarkdownEditor({
       onClick={() => setEditing(true)}
       onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); setEditing(true); } }}
       title="Click to edit"
-      className="group relative -mx-1.5 cursor-text rounded-[8px] border border-dashed border-transparent px-1.5 py-0.5 transition-colors duration-150 ease-out hover:border-[var(--color-signal,#2563EB)]/30 hover:bg-[var(--color-signal,#2563EB)]/[0.04]"
+      className={cn(
+        "group relative -mx-1.5 cursor-text rounded-[8px] border border-dashed px-1.5 py-0.5 transition-colors duration-150 ease-out hover:border-[var(--color-signal,#2563EB)]/30 hover:bg-[var(--color-signal,#2563EB)]/[0.04]",
+        promptToWrite ? "mx-0 border-foreground/20 px-4 py-6 text-center" : "border-transparent",
+      )}
     >
-      <DocMarkdown>{rendered || "_Click to add copy…_"}</DocMarkdown>
+      {promptToWrite
+        ? <span className="text-sm font-medium text-foreground/70">{emptyLabel}</span>
+        : <DocMarkdown>{rendered || "_Click to add copy…_"}</DocMarkdown>}
       <span className="pointer-events-none absolute right-1.5 top-1.5 flex items-center gap-1 rounded-full bg-white/90 px-1.5 py-0.5 text-[10px] font-medium text-[var(--color-signal,#2563EB)] opacity-0 shadow-sm transition-opacity duration-150 ease-out group-hover:opacity-100">
         <Pencil className="h-3 w-3" /> Edit
       </span>
@@ -2486,17 +2514,30 @@ export function ProposalSigningPage({ token, preview = false }: { token: string;
 
             {/* Deliverables: structured editor/display when items exist; else content default
                 scope (markdown) or the legacy serviceDescription/bullets fallback. */}
-            {isDraft ? (
+            {isRetainer(proposal as BillingTerms) ? (
+              // A custom retainer's deliverables are whatever was agreed, so the rep writes them.
+              isDraft ? (
+                <MarkdownEditor
+                  stored={proposal.serviceDescription ?? ""}
+                  toPatch={(md) => ({ serviceDescription: md })}
+                  proposalId={proposal.id}
+                  ariaLabel="What's included"
+                  emptyLabel="Click to write what's included"
+                />
+              ) : (
+                <DocMarkdown>{proposal.serviceDescription ?? ""}</DocMarkdown>
+              )
+            ) : isDraft ? (
               // Legacy drafts with free-text scope and no structured deliverables keep the
               // free-text editor so nothing is stranded; everything else gets the structured
               // deliverables editor (the normal, content-backed path).
               !proposal.deliverables?.items?.length && proposal.serviceDescription ? (
                 <InlineEditScope value={proposal.serviceDescription} proposalId={proposal.id} />
               ) : (
-                <DeliverablesEditor deliverables={proposal.deliverables ?? null} proposalId={proposal.id} period={deliverablePeriod(proposal as BillingTerms)} />
+                <DeliverablesEditor deliverables={proposal.deliverables ?? null} proposalId={proposal.id} />
               )
             ) : proposal.deliverables && proposal.deliverables.items.length > 0 ? (
-              <DeliverablesDisplay deliverables={proposal.deliverables} period={deliverablePeriod(proposal as BillingTerms)} />
+              <DeliverablesDisplay deliverables={proposal.deliverables} />
             ) : proposal.serviceDescription ? (
               <ScopeDisplay text={proposal.serviceDescription} />
             ) : content ? (

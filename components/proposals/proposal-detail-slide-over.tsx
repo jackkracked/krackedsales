@@ -10,6 +10,7 @@ import { toZonedDate } from "@/lib/utils/timezone";
 import { ProposalStatusBadge } from "./proposal-status-badge";
 import { ActivityTimeline } from "./engagement";
 import { BillingActivity } from "./billing-activity";
+import { markdownToPlain } from "@/lib/proposals/content";
 import { discountInfo, clientSentence, fullTermTotal, termMultiplier, managementSchedule, isNinetyDay, billingAnchor, type BillingTerms, isRetainer, priceSuffix } from "@/lib/proposals/billing";
 import { CreditChip, type ProposalCredit, type TeamMember } from "@/components/proposals/credit-chip";
 
@@ -647,7 +648,7 @@ export function ProposalDetailSlideOver({ proposal, onClose, onUpdated, onDelete
           {proposal.serviceDescription && (
             <div>
               <p data-r10n-proposal-section className="text-[11px] font-semibold uppercase tracking-wide text-muted-foreground mb-1.5">Service</p>
-              <ScopeDisplay text={proposal.serviceDescription} />
+              <ScopeDisplay text={isRetainer(proposal as BillingTerms) ? markdownToPlain(proposal.serviceDescription) : proposal.serviceDescription} />
             </div>
           )}
 

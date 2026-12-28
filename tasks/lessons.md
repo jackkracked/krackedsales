@@ -534,3 +534,9 @@ Store only what actually differs from the default, and the default stays live.
 ## 2026-12-29: Stripe Checkout defaults can change the deal
 - Adaptive Pricing offered the client Thai baht at a floating rate, and Link re-added bank payments to a
   "card only" session. **Rule:** open the real Checkout page and look at it before shipping a billing flow.
+
+## 2026-12-29: a blanket text replace broke the price on every PDF
+- Removing `{suffix}` everywhere also hit `${suffix}` in the price line, so PDFs read "$4,500$". Types,
+  lint, build and 58 end-to-end checks all passed; only reading the PDF caught it, before deploy.
+- **Rule:** scope replacements to exact lines, and run scripts/prove-pdf-text.tsx (every deal type) after
+  touching lib/pdf. Diff its output against main to prove other deals did not move.
