@@ -11,7 +11,7 @@
  * structural part of every email (URL wired automatically, label editable), so a
  * client can never receive a reminder with a missing or broken action.
  */
-import { fmtMoney, amountBlockLabel, priceSuffix, fullTermTotal, fmtDay } from "@/lib/proposals/billing";
+import { fmtMoney, amountBlockLabel, priceSuffix, fullTermTotal, isRetainer, signupCharge, fmtDay } from "@/lib/proposals/billing";
 import type { proposals, proposalInstalments } from "@/lib/db/schema";
 
 type ProposalRow = typeof proposals.$inferSelect;
@@ -74,7 +74,7 @@ export function resolveVars(ctx: ResolveContext): Record<string, string> {
     "client.name": p.contactName,
     "proposal.package": amountBlockLabel(p),
     "proposal.value": proposalValue(p),
-    "invoice.amount": instalment ? fmtMoney(instalment.amount, p.currency) : fmtMoney(p.totalAmount, p.currency),
+    "invoice.amount": instalment ? fmtMoney(instalment.amount, p.currency) : fmtMoney(isRetainer(p) ? signupCharge(p) : p.totalAmount, p.currency),
     "invoice.dueDate": instalment?.dueDate ? fmtDay(instalment.dueDate) ?? "" : "",
     "rep.name": repName ? firstName(repName) : "Gage",
   };

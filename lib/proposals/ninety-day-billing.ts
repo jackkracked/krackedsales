@@ -69,7 +69,7 @@ export function priceCycleDays(price: Stripe.Price | null | undefined): number {
  * One coupon per proposal, keyed by proposal id, so a retried, resumed or re-signed checkout can
  * never mint a second coupon and stack two discounts on the same deal.
  */
-async function ensureOnceCoupon(
+export async function ensureOnceCoupon(
   stripe: Stripe,
   opts: { existingCouponId?: string | null; oneOffDiscountCents?: number; currency: string; proposalId: string },
 ): Promise<string | null> {

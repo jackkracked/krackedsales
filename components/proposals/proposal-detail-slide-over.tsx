@@ -10,7 +10,7 @@ import { toZonedDate } from "@/lib/utils/timezone";
 import { ProposalStatusBadge } from "./proposal-status-badge";
 import { ActivityTimeline } from "./engagement";
 import { BillingActivity } from "./billing-activity";
-import { discountInfo, clientSentence, fullTermTotal, termMultiplier, managementSchedule, isNinetyDay, billingAnchor, type BillingTerms } from "@/lib/proposals/billing";
+import { discountInfo, clientSentence, fullTermTotal, termMultiplier, managementSchedule, isNinetyDay, billingAnchor, type BillingTerms, isRetainer, priceSuffix } from "@/lib/proposals/billing";
 import { CreditChip, type ProposalCredit, type TeamMember } from "@/components/proposals/credit-chip";
 
 interface Instalment {
@@ -58,6 +58,7 @@ interface Proposal {
   startDate?: string | null;
   // 90-Day Management billing display fields.
   managementOption?: string | null;
+  termPayments?: number | null;
   autoRebillMode?: string | null;
   firstPaymentSplit?: Array<{ amount: number; offsetDays?: number }> | null;
   contractStartAt?: string | null;
@@ -536,6 +537,9 @@ export function ProposalDetailSlideOver({ proposal, onClose, onUpdated, onDelete
                   style={{ fontFamily: "var(--font-heading)" }}
                 >
                   {fmtAmount(fullTermTotal(terms), proposal.currency)}
+                  {isRetainer(terms) && priceSuffix(terms) && (
+                    <span className="text-base font-medium text-muted-foreground">{priceSuffix(terms)}</span>
+                  )}
                 </p>
                 {disc && (
                   <p data-r10n-proposal-discount className="text-xs font-semibold text-green-700 mt-0.5">
@@ -674,7 +678,7 @@ export function ProposalDetailSlideOver({ proposal, onClose, onUpdated, onDelete
                         proposal.billingIntervalCount && proposal.billingIntervalCount > 1
                           ? `${proposal.billingIntervalCount} ${proposal.billingInterval}s`
                           : proposal.billingInterval
-                      }`}
+                      }${proposal.termPayments ? `, ${proposal.termPayments} payment${proposal.termPayments === 1 ? "" : "s"}` : ""}`}
                 </span>
                 {billingAnchor(proposal as BillingTerms) && (
                   <span className="text-xs text-muted-foreground ml-auto">

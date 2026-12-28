@@ -153,10 +153,11 @@ async function buildSource(
       const prepaidMap = new Map<string, Date | null>();
       if (subPropIds.length) {
         const props = await db()
-          .select({ id: proposals.id, autoRenew: proposals.autoRenew, endDate: proposals.endDate })
+          .select({ id: proposals.id, autoRenew: proposals.autoRenew, endDate: proposals.endDate, termPayments: proposals.termPayments })
           .from(proposals)
           .where(inArray(proposals.id, subPropIds));
-        for (const p of props) if (p.autoRenew === false) prepaidMap.set(p.id, p.endDate);
+        // Several payments that then stop is a fixed term, not a prepaid one.
+        for (const p of props) if (p.autoRenew === false && (p.termPayments ?? 1) === 1) prepaidMap.set(p.id, p.endDate);
       }
       subs.sort((a, b) => (b.items.data[0] ? toMonthlyDollars(b.items.data[0]) : 0) - (a.items.data[0] ? toMonthlyDollars(a.items.data[0]) : 0));
       let periodSum = 0;

@@ -19,7 +19,8 @@ const EASE_OUT = [0.23, 1, 0.32, 1] as const;        // entrances + feedback
 const SPRING_SELECT = { type: "spring" as const, duration: 0.4, bounce: 0.16 };
 const SPRING_PILL = { type: "spring" as const, duration: 0.38, bounce: 0.14 };
 import {
-  fmtMoney, clientSentence, billingModel, periodPhrase, fmtDay, type BillingTerms,
+  fmtMoney, clientSentence, periodPhrase, cadencePhrase, priceSuffix, amountBlockLabel, fmtDay,
+  fullTermTotal, signupCharge, discountInfo, firstPaymentDiscount, deliverablePeriod, isMonthToMonth, type BillingTerms,
 } from "@/lib/proposals/billing";
 
 function toTitleCase(str: string): string {
@@ -47,12 +48,6 @@ interface CustomFlow {
   type: "email" | "sms";
 }
 
-interface DepositInstalment {
-  id: string;
-  amount: number;
-  dueDate: string;
-}
-
 interface FormState {
   contact: GHLContact | null;
   type: "management" | "project";
@@ -76,18 +71,19 @@ interface FormState {
   // A project is a single payment, so its scope is always "total" (see effectiveScope).
   discountScope: "recurring" | "first_payment";
   startDate: string;
-  subscriptionStartDate: string; // when recurring billing first charges (blank = default)
   // Deal / billing
   paymentStructure: "subscription" | "single" | "instalment";
-  autoRenew: boolean;
-  billingInterval: "day" | "week" | "month" | "year";
-  billingIntervalCount: string;
   instalments: Instalment[];
-  hasDeposit: boolean;
-  depositInstalments: DepositInstalment[];
   // 90-Day Management
   managementOption: "upfront" | "spread";
   autoRebillMode: "none" | "monthly" | "full90";
+  // Management splits into the 90-day packages and everything else ("custom").
+  plan: "ninety" | "custom";
+  customTerms: "monthly" | "other";
+  everyCount: string;                       // "other" terms only: bill every N...
+  everyUnit: "week" | "month" | "year";
+  ends: "never" | "after";
+  endsAfter: string;                        // number of payments
   selectedPackageId: string;
   splitFirstPayment: boolean;
   firstPaymentPortions: { id: string; amount: string; offsetDays: string }[];
@@ -128,11 +124,38 @@ const SMS_FLOWS = [
 
 const CURRENCIES = ["USD", "EUR", "GBP", "CAD", "AUD"];
 
+interface RetainerTerms { interval: "week" | "month" | "year"; count: number; payments: number | null }
+
+/** The custom retainer's billing terms, or null when this deal is a 90-day package or a project. */
+function retainerOf(form: FormState): RetainerTerms | null {
+  if (form.type !== "management" || form.plan !== "custom") return null;
+  if (form.customTerms === "monthly") return { interval: "month", count: 1, payments: null };
+  return {
+    interval: form.everyUnit,
+    count: parseInt(form.everyCount) || 0,
+    payments: form.ends === "after" ? parseInt(form.endsAfter) || 0 : null,
+  };
+}
+
+/** Stripe's longest billing period is a year. Mirrors the server's own check. */
+const MAX_EVERY = { week: 52, month: 12, year: 1 } as const;
+
+/** Why these terms can't be billed, in the rep's words, or null when they're fine. */
+function retainerProblem(t: RetainerTerms): string | null {
+  if (t.count < 1 || t.count > MAX_EVERY[t.interval]) {
+    return t.interval === "year" ? "Billing can be at most one year apart." : `Enter 1 to ${MAX_EVERY[t.interval]} ${t.interval}s.`;
+  }
+  if (t.payments != null && (t.payments < 1 || t.payments > 60)) return "Enter 1 to 60 payments.";
+  return null;
+}
+
 /**
  * A project is one payment, so its discount is inherently one-time off the total. Only a
  * management retainer bills repeatedly, so only it gets the recurring-vs-once choice.
  */
 function effectiveScope(form: FormState): "recurring" | "first_payment" | "total" {
+  // One payment in total: "first payment only" and "every payment" are the same money.
+  if (retainerOf(form)?.payments === 1) return "recurring";
   return form.type === "management" ? form.discountScope : "total";
 }
 
@@ -171,21 +194,50 @@ function newInstalment(): Instalment {
   return { id: Math.random().toString(36).slice(2), amount: 0, dueDate: format(new Date(), "yyyy-MM-dd") };
 }
 
-function newDepositInstalment(): DepositInstalment {
-  return { id: Math.random().toString(36).slice(2), amount: 0, dueDate: format(new Date(), "yyyy-MM-dd") };
-}
-
 function newCustomFlow(): CustomFlow {
   return { id: Math.random().toString(36).slice(2), name: "", count: 1, type: "email" };
+}
+
+/** The period the deliverable counts cover: "over 90 days", "per month", "per 2 weeks". */
+function periodOf(form: FormState): string {
+  return deliverablePeriod(termsOf(form)) ?? "over 90 days";
+}
+
+/** The form as billing terms, so every preview is worded by the code that words the real thing. */
+function termsOf(form: FormState): BillingTerms {
+  const retainer = retainerOf(form);
+  const management = form.type === "management";
+  const hasDiscount = discountAmountOf(form) > 0;
+  return {
+    type: form.type,
+    paymentStructure: management ? "subscription" : form.paymentStructure,
+    totalAmount: billedTotalOf(form),
+    currency: form.currency.toLowerCase(),
+    billingInterval: retainer?.interval ?? "month",
+    billingIntervalCount: retainer ? Math.max(1, retainer.count) : 1,
+    autoRenew: retainer ? retainer.payments == null : management ? form.autoRebillMode !== "none" : false,
+    managementOption: retainer ? "retainer" : management ? form.managementOption : null,
+    termPayments: retainer?.payments == null ? null : Math.max(1, retainer.payments),
+    autoRebillMode: retainer ? "none" : form.autoRebillMode,
+    firstPaymentSplit: !retainer && management && form.managementOption === "spread" && form.splitFirstPayment
+      ? form.firstPaymentPortions.map((p) => ({ amount: parseFloat(p.amount) || 0, offsetDays: parseInt(p.offsetDays) || 0 }))
+      : null,
+    listAmount: hasDiscount ? parseFloat(form.totalAmount) || 0 : null,
+    discountType: hasDiscount ? form.discountType : null,
+    discountValue: hasDiscount ? parseFloat(form.discountValue) || 0 : null,
+    discountScope: hasDiscount ? effectiveScope(form) : null,
+    startDate: form.startDate || null,
+  };
 }
 
 function compileScope(form: FormState): string {
   if (form.type === "management") {
     const lines: string[] = [];
-    if (parseInt(form.emailCampaigns) > 0) lines.push(`Emails (campaigns + flows): ${form.emailCampaigns}`);
-    if (parseInt(form.smsCampaigns) > 0) lines.push(`SMS Campaigns: ${form.smsCampaigns}`);
-    if (parseInt(form.flowEmails) > 0) lines.push(`Flow Emails: ${form.flowEmails}`);
-    if (parseInt(form.popUps) > 0) lines.push(`Pop-up redesigns: ${form.popUps}`);
+    const per = retainerOf(form) ? ` ${periodOf(form)}` : "";
+    if (parseInt(form.emailCampaigns) > 0) lines.push(`Emails (campaigns + flows): ${form.emailCampaigns}${per}`);
+    if (parseInt(form.smsCampaigns) > 0) lines.push(`SMS Campaigns: ${form.smsCampaigns}${per}`);
+    if (parseInt(form.flowEmails) > 0) lines.push(`Flow Emails: ${form.flowEmails}${per}`);
+    if (parseInt(form.popUps) > 0) lines.push(`Pop-up redesigns: ${form.popUps}${per}`);
     form.extras.forEach(e => { if (e.trim()) lines.push(e.trim()); });
     if (form.scopeNotes) lines.push(form.scopeNotes);
     return lines.join("\n");
@@ -272,7 +324,7 @@ function scopeSummary(form: FormState): string {
     if (s) parts.push(`${s} SMS`);
     if (f) parts.push(`${f} flow email${f > 1 ? "s" : ""}`);
     if (p) parts.push(`${p} pop-up${p > 1 ? "s" : ""}`);
-    return parts.length ? `${parts.join(" · ")} over 90 days` : "Retention management";
+    return parts.length ? `${parts.join(" · ")} ${periodOf(form)}` : "Retention management";
   }
   const flowCount =
     Object.values(form.selectedFlows).filter(n => n > 0).length +
@@ -288,6 +340,9 @@ function symbolFor(currency: string): string {
 /** The price-field label, adapted to the chosen deal shape so the number is never ambiguous. */
 function amountLabel(form: FormState): string {
   if (form.type === "project") return "Project price";
+  const retainer = retainerOf(form);
+  if (retainer?.payments === 1) return "Total price";
+  if (retainer) return `Amount ${periodOf(form)}`;
   // 90-Day Management: the price entered is the MONTHLY retainer, billed across the 90-day term.
   return "Amount per month";
 }
@@ -304,8 +359,7 @@ function activeSteps(form: FormState): StepKey[] {
   const steps: StepKey[] = ["client", "work", "scope", "deal", "price"];
   const needsSchedule =
     (form.type === "project" && form.paymentStructure === "instalment") ||
-    (form.type === "management" && form.autoRenew && form.hasDeposit) ||
-    (form.type === "management" && form.managementOption === "spread" && form.splitFirstPayment);
+    (form.type === "management" && form.plan === "ninety" && form.managementOption === "spread" && form.splitFirstPayment);
   if (needsSchedule) steps.push("schedule");
   steps.push("reveal");
   return steps;
@@ -621,7 +675,7 @@ function CountUp({ value, prefix, animateOn }: { value: number; prefix: string; 
   return <motion.span>{text}</motion.span>;
 }
 
-/** Reusable schedule editor for instalments / deposit payments. */
+/** Schedule editor for project instalments. */
 function ScheduleEditor({ rows, currencySymbol, onUpdate, onAdd, onRemove, onDistribute, total, addLabel }: {
   rows: { id: string; amount: number; dueDate: string }[];
   currencySymbol: string;
@@ -706,16 +760,16 @@ export function ProposalCreateModal({ onClose, onCreated }: ProposalCreateModalP
     // Today's behaviour, so an untouched builder produces exactly what it did before.
     discountScope: "recurring",
     startDate: format(toZonedDate(new Date(), tz), "yyyy-MM-dd"),
-    subscriptionStartDate: "",
     paymentStructure: "subscription",
-    autoRenew: true,
-    billingInterval: "month",
-    billingIntervalCount: "1",
     instalments: [newInstalment(), newInstalment()],
-    hasDeposit: false,
-    depositInstalments: [newDepositInstalment()],
     managementOption: "upfront",
     autoRebillMode: "none",
+    plan: "ninety",
+    customTerms: "monthly",
+    everyCount: "1",
+    everyUnit: "month",
+    ends: "never",
+    endsAfter: "6",
     selectedPackageId: "",
     splitFirstPayment: false,
     firstPaymentPortions: [],
@@ -734,8 +788,17 @@ export function ProposalCreateModal({ onClose, onCreated }: ProposalCreateModalP
     setForm(prev => ({ ...prev, type, paymentStructure: type === "management" ? "subscription" : "single" }));
   }
 
-  function setAutoRenew(on: boolean) {
-    setForm(prev => ({ ...prev, autoRenew: on, hasDeposit: on ? prev.hasDeposit : false }));
+  /** Switch between the 90-day packages and custom terms. A package's price and value stack are
+   *  written for 90 days ("3 total"), so they never carry over into a monthly deal. */
+  function setPlan(plan: FormState["plan"]) {
+    setForm(prev => {
+      if (prev.plan === plan) return prev;
+      const fromPackage = plan === "custom" && !!prev.selectedPackageId;
+      return {
+        ...prev, plan,
+        ...(fromPackage ? { selectedPackageId: "", totalAmount: "", emailCampaigns: "", popUps: "", extras: [] } : {}),
+      };
+    });
   }
 
   /** Pick a 90-day package: pre-fill the monthly price + the real deliverable fields + the value
@@ -849,21 +912,6 @@ export function ProposalCreateModal({ onClose, onCreated }: ProposalCreateModalP
     setForm(prev => ({ ...prev, instalments: prev.instalments.map((i, idx) => ({ ...i, amount: idx === count - 1 ? Math.round((total - each * (count - 1)) * 100) / 100 : each })) }));
   }
 
-  function updateDepositInstalment(id: string, field: "amount" | "dueDate", val: string | number) {
-    setForm(prev => ({ ...prev, depositInstalments: prev.depositInstalments.map(i => i.id === id ? { ...i, [field]: val } : i) }));
-  }
-  function addDepositInstalment() { setForm(prev => ({ ...prev, depositInstalments: [...prev.depositInstalments, newDepositInstalment()] })); }
-  function removeDepositInstalment(id: string) { setForm(prev => ({ ...prev, depositInstalments: prev.depositInstalments.filter(i => i.id !== id) })); }
-  function distributeDepositEvenly() {
-    // Split the CURRENT deposit total evenly across the payments (deposit is any amount now,
-    // no longer forced to one billing cycle).
-    const total = form.depositInstalments.reduce((a, i) => a + (i.amount || 0), 0);
-    const count = form.depositInstalments.length;
-    if (!count || total <= 0) return;
-    const each = Math.round((total / count) * 100) / 100;
-    setForm(prev => ({ ...prev, depositInstalments: prev.depositInstalments.map((i, idx) => ({ ...i, amount: idx === count - 1 ? Math.round((total - each * (count - 1)) * 100) / 100 : each })) }));
-  }
-
   // ── derived ──
   const steps = activeSteps(form);
   const safeIndex = Math.min(stepIndex, steps.length - 1);
@@ -884,25 +932,18 @@ export function ProposalCreateModal({ onClose, onCreated }: ProposalCreateModalP
   const fullTermPreview = Math.round((billedTotal * 3 - (discountScope === "first_payment" ? discountAmount : 0)) * 100) / 100;
   const currencySymbol = symbolFor(form.currency);
   // First-payment split (spread only): portions must add up to the monthly amount.
-  const isSplitSchedule = form.type === "management" && form.managementOption === "spread" && form.splitFirstPayment;
+  const retainer = retainerOf(form);
+  const retainerIssue = retainer ? retainerProblem(retainer) : null;
+  const isSplitSchedule = form.type === "management" && form.plan === "ninety" && form.managementOption === "spread" && form.splitFirstPayment;
   const splitSum = Math.round(form.firstPaymentPortions.reduce((a, p) => a + (parseFloat(p.amount) || 0), 0) * 100) / 100;
   const splitSumOk = Math.abs(splitSum - billedTotal) < 0.01 && form.firstPaymentPortions.every(p => (parseFloat(p.amount) || 0) > 0);
 
-  const previewTerms: BillingTerms = {
-    type: form.type,
-    paymentStructure: form.paymentStructure,
-    totalAmount: billedTotal,
-    currency: form.currency.toLowerCase(),
-    billingInterval: form.billingInterval,
-    billingIntervalCount: parseInt(form.billingIntervalCount) || 1,
-    autoRenew: form.autoRenew,
-    listAmount: hasDiscount ? enteredPrice : null,
-    startDate: form.startDate || null,
-  };
+  const previewTerms = termsOf(form);
 
   function canAdvance(): boolean {
     switch (currentKey) {
       case "client": return !!form.contact;
+      case "deal": return !retainerIssue;
       // `discountOverruns` is load-bearing: under "first payment" scope the recurring price stays
       // whole, so billedTotal is still positive even when the discount exceeds it. Without this a
       // rep could advance with a 100%-off first payment and hand Stripe a zero-value first invoice.
@@ -912,11 +953,6 @@ export function ProposalCreateModal({ onClose, onCreated }: ProposalCreateModalP
         if (form.type === "project" && form.paymentStructure === "instalment") {
           const sum = form.instalments.reduce((acc, i) => acc + (i.amount || 0), 0);
           return Math.abs(sum - billedTotal) < 0.01 && form.instalments.length > 0;
-        }
-        if (form.hasDeposit) {
-          // Deposit can be ANY amount now (independent of the retainer): just require it to be positive.
-          const sum = form.depositInstalments.reduce((acc, i) => acc + (i.amount || 0), 0);
-          return sum > 0 && form.depositInstalments.length > 0;
         }
         return true;
       }
@@ -958,7 +994,7 @@ export function ProposalCreateModal({ onClose, onCreated }: ProposalCreateModalP
         currency: form.currency.toLowerCase(),
         paymentStructure: form.paymentStructure,
         // 90-day auto-renew is derived from the rebill choice: "none" stops at term end.
-        autoRenew: form.type === "management" ? form.autoRebillMode !== "none" : false,
+        autoRenew: previewTerms.autoRenew,
         startDate: form.startDate || null,
         notes: form.notes || null,
       };
@@ -974,7 +1010,12 @@ export function ProposalCreateModal({ onClose, onCreated }: ProposalCreateModalP
         // payment 1 ("first_payment"). Without it the server would subtract twice.
         payload.discountScope = effectiveScope(form);
       }
-      if (form.type === "management") {
+      if (retainer) {
+        payload.managementOption = "retainer";
+        payload.billingInterval = retainer.interval;
+        payload.billingIntervalCount = retainer.count;
+        payload.termPayments = retainer.payments;
+      } else if (form.type === "management") {
         payload.billingInterval = "month";
         payload.billingIntervalCount = 1;
         // The 90-Day Management billing model + post-term rebill control.
@@ -1098,11 +1139,17 @@ export function ProposalCreateModal({ onClose, onCreated }: ProposalCreateModalP
               {currentKey === "scope" && (
                 <div>
                   <h3 data-r10n-proposal-q className="text-[1.6rem] leading-[1.15] font-bold text-foreground mb-1.5 tracking-[-0.02em] text-balance" style={{ fontFamily: "var(--font-heading)" }}>What&apos;s included?</h3>
-                  <p className="text-sm text-muted-foreground mb-5">{form.type === "management" ? "Monthly deliverables." : "Pick the flows in this build."}</p>
+                  <p className="text-sm text-muted-foreground mb-5">{form.type === "management" ? "Choose the plan, then what they get." : "Pick the flows in this build."}</p>
                   {form.type === "management" ? (
                     <div className="space-y-5">
+                      <Segmented id="seg-plan"
+                        options={[{ key: "ninety", label: "90-day package" }, { key: "custom", label: "Custom retainer" }]}
+                        value={form.plan}
+                        onChange={(k) => setPlan(k as FormState["plan"])}
+                      />
+
                       {/* Package picker — 2 / 2 / 1 grid. Selecting one pre-fills the fields + value stack. */}
-                      <div>
+                      {form.plan === "ninety" && <div>
                         <label className="flex items-center gap-1.5 text-xs font-medium text-foreground mb-2"><Package className="w-3.5 h-3.5 text-muted-foreground" /> Package <span className="text-muted-foreground font-normal">(pre-fills everything, still editable)</span></label>
                         <div className="grid grid-cols-2 gap-2">
                           {PACKAGE_TIERS.map(pkg => {
@@ -1117,24 +1164,24 @@ export function ProposalCreateModal({ onClose, onCreated }: ProposalCreateModalP
                                   <span data-r10n-signal-chip className="absolute -top-2 right-3 px-1.5 py-0.5 rounded-full bg-primary text-primary-foreground text-[9px] font-bold uppercase tracking-wide">Most Popular</span>
                                 )}
                                 <div className="flex items-center justify-between gap-2">
-                                  <span className={cn("text-[14px] font-semibold tracking-[-0.01em]", active ? "text-primary" : "text-foreground")} style={{ fontFamily: "var(--font-heading)" }}>{pkg.name}</span>
+                                  <span className={cn("text-[14px] font-semibold tracking-[-0.01em]", active ? "text-primary" : "text-foreground")} style={{ fontFamily: "var(--font-heading)" }}>{pkg.isCustom ? "Custom 90-day" : pkg.name}</span>
                                   <span data-r10n-choice-radio data-active={active} className={cn("w-[17px] h-[17px] rounded-full border-[1.5px] flex items-center justify-center shrink-0 transition-colors duration-200", active ? "border-primary bg-primary" : "border-border")}>
                                     {active && <motion.span initial={reduce ? false : { scale: 0 }} animate={{ scale: 1 }} transition={SPRING_SELECT} className="w-1.5 h-1.5 rounded-full bg-primary-foreground" />}
                                   </span>
                                 </div>
                                 <div className="mt-1">
-                                  <span className={cn("text-[15px] font-bold tabular-nums", active ? "text-primary" : "text-foreground")} style={{ fontFamily: "var(--font-heading)" }}>{pkg.isCustom ? "Custom" : `$${termPriceOf(pkg).toLocaleString()}`}</span>
+                                  <span className={cn("text-[15px] font-bold tabular-nums", active ? "text-primary" : "text-foreground")} style={{ fontFamily: "var(--font-heading)" }}>{pkg.isCustom ? "Set your price" : `$${termPriceOf(pkg).toLocaleString()}`}</span>
                                   {!pkg.isCustom && <span className="text-[11px] text-muted-foreground font-normal"> · 90 days</span>}
                                 </div>
                               </motion.button>
                             );
                           })}
                         </div>
-                      </div>
+                      </div>}
 
                       {/* Deliverables — the two headline counts (over the 90-day term). Pre-filled by the package. */}
                       <motion.div key={form.selectedPackageId || "none"} initial={reduce ? false : { opacity: 0.4 }} animate={{ opacity: 1 }} transition={{ duration: 0.28, ease: EASE_OUT }}>
-                        <label className="block text-xs font-medium text-foreground mb-2">Deliverables <span className="text-muted-foreground font-normal">(over 90 days)</span></label>
+                        <label className="block text-xs font-medium text-foreground mb-2">Deliverables <span className="text-muted-foreground font-normal">({periodOf(form)})</span></label>
                         <div className="grid grid-cols-2 gap-2.5">
                           {([{ key: "emailCampaigns", label: "Emails (campaigns + flows)" }, { key: "popUps", label: "Pop-up redesigns" }] as const).map(({ key, label }) => (
                             <div key={key}>
@@ -1165,7 +1212,7 @@ export function ProposalCreateModal({ onClose, onCreated }: ProposalCreateModalP
                             ))}
                           </AnimatePresence>
                           {form.extras.length === 0 && (
-                            <p className="px-2.5 py-2 text-[12px] text-muted-foreground">Pick a package, or add what&apos;s included below.</p>
+                            <p className="px-2.5 py-2 text-[12px] text-muted-foreground">{form.plan === "custom" ? "Add what's included below." : "Pick a package, or add what's included below."}</p>
                           )}
                           <div className="flex items-center gap-2 px-2.5 py-1.5 border-t border-border/50 mt-0.5">
                             <Plus className="w-3.5 h-3.5 text-muted-foreground shrink-0" />
@@ -1241,7 +1288,42 @@ export function ProposalCreateModal({ onClose, onCreated }: ProposalCreateModalP
                   <h3 data-r10n-proposal-q className="text-[1.6rem] leading-[1.15] font-bold text-foreground mb-1.5 tracking-[-0.02em] text-balance" style={{ fontFamily: "var(--font-heading)" }}>How does {form.contact ? toTitleCase(form.contact.name.split(" ")[0]) : "the client"} pay?</h3>
                   <p className="text-sm text-muted-foreground mb-5">Pick the deal — we handle the billing.</p>
 
-                  {form.type === "management" ? (
+                  {retainer ? (
+                    <div className="space-y-3">
+                      <ChoiceCard active={form.customTerms === "monthly"} icon={Repeat} title="Month to month" desc="Same date every month. No end date, 30 days' notice to cancel." onClick={() => set("customTerms", "monthly")} />
+                      <ChoiceCard active={form.customTerms === "other"} icon={CalendarClock} title="Other terms" desc="Choose how often it bills and when it stops." onClick={() => set("customTerms", "other")}>
+                        <div className="space-y-3.5">
+                          <div className="flex items-center gap-2">
+                            <label htmlFor="every-count" className="w-14 text-xs font-medium text-foreground">Every</label>
+                            <input id="every-count" type="number" inputMode="numeric" min={1} max={MAX_EVERY[form.everyUnit]} step={1} value={form.everyCount} onChange={e => set("everyCount", e.target.value)}
+                              className="w-16 px-2.5 py-2 text-sm text-center tabular-nums bg-background border border-border rounded-[7px] text-foreground focus:outline-none focus:ring-2 focus:ring-primary/30 focus:border-primary/50" />
+                            <select aria-label="Billing period" value={form.everyUnit} onChange={e => { const unit = e.target.value as FormState["everyUnit"]; setForm(prev => ({ ...prev, everyUnit: unit, everyCount: unit === "year" ? "1" : prev.everyCount })); }}
+                              className="px-3 py-2 text-sm bg-background border border-border rounded-[7px] text-foreground focus:outline-none focus:ring-2 focus:ring-primary/30 focus:border-primary/50">
+                              <option value="week">{form.everyCount === "1" ? "week" : "weeks"}</option><option value="month">{form.everyCount === "1" ? "month" : "months"}</option><option value="year">year</option>
+                            </select>
+                          </div>
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="w-14 text-xs font-medium text-foreground">Ends</span>
+                            <Segmented id="seg-ends"
+                              options={[{ key: "never", label: "When cancelled" }, { key: "after", label: "Set number" }]}
+                              value={form.ends}
+                              onChange={(k) => set("ends", k as FormState["ends"])}
+                            />
+                          </div>
+                          {form.ends === "after" && (
+                            <div className="flex items-center gap-2">
+                              <label htmlFor="ends-after" className="w-14 leading-tight text-xs font-medium text-foreground">Stops after</label>
+                              <input id="ends-after" type="number" inputMode="numeric" min={1} max={60} step={1} value={form.endsAfter} onChange={e => set("endsAfter", e.target.value)}
+                                className="w-16 px-2.5 py-2 text-sm text-center tabular-nums bg-background border border-border rounded-[7px] text-foreground focus:outline-none focus:ring-2 focus:ring-primary/30 focus:border-primary/50" />
+                              <span className="text-xs text-muted-foreground">{form.endsAfter === "1" ? "payment" : "payments"}</span>
+                            </div>
+                          )}
+                          {retainerIssue && <p role="status" aria-live="polite" className="text-[11px] text-amber-700">{retainerIssue}</p>}
+                        </div>
+                      </ChoiceCard>
+                      <p className="px-1 text-[11px] leading-relaxed text-muted-foreground">The first payment is taken when they sign. After that, Stripe charges their card automatically.</p>
+                    </div>
+                  ) : form.type === "management" ? (
                     <div className="space-y-3">
                       <ChoiceCard active={form.managementOption === "upfront"} icon={Zap} title="Pay in full" desc="The full 90 days in one payment." onClick={() => set("managementOption", "upfront")} />
                       <ChoiceCard active={form.managementOption === "spread"} icon={CreditCard} title="Pay every 30 days" desc="Billed as three monthly payments." onClick={() => set("managementOption", "spread")}>
@@ -1327,26 +1409,26 @@ export function ProposalCreateModal({ onClose, onCreated }: ProposalCreateModalP
                           {/* Scope: a monthly retainer charges repeatedly, so "£250 off" is ambiguous
                               until the rep says whether it repeats. A project has one payment, so
                               there is nothing to choose and we say so rather than show a dead control. */}
-                          {form.type === "management" ? (
+                          {retainer?.payments === 1 ? null : form.type === "management" ? (
                             <div className="mt-2.5">
                               <span className="block text-[11px] font-medium text-muted-foreground mb-1.5">Comes off</span>
                               <div className="grid grid-cols-2 gap-2">
                                 {/* Upfront is a single payment covering all 3 months, so "first
                                     payment only" would be meaningless wording for the same maths:
                                     once off the term total vs off each month inside it. */}
-                                {(form.managementOption === "upfront" ? ([
+                                {(!retainer && form.managementOption === "upfront" ? ([
                                   { v: "first_payment", label: "The total, once", hint: "One-time" },
                                   { v: "recurring", label: "Each of the 3 months", hint: `${discountPct}% off × 3` },
                                 ] as const) : ([
                                   { v: "first_payment", label: "First payment only", hint: "One-time" },
-                                  { v: "recurring", label: "Every payment", hint: "Repeats monthly" },
+                                  { v: "recurring", label: "Every payment", hint: retainer ? "Repeats every time" : "Repeats monthly" },
                                 ] as const)).map(o => (
                                   <button key={o.v} type="button" onClick={() => set("discountScope", o.v)}
                                     data-r10n-sel data-active={form.discountScope === o.v}
                                     className={cn("px-3 py-2 rounded-[7px] border text-left transition-colors",
-                                      form.discountScope === o.v ? "border-primary bg-primary/5" : "border-border bg-background hover:border-foreground/20")}>
-                                    <span className={cn("block text-[12px] font-semibold", form.discountScope === o.v ? "text-foreground" : "text-muted-foreground")}>{o.label}</span>
-                                    <span className="block text-[10.5px] text-muted-foreground mt-0.5">{o.hint}</span>
+                                      form.discountScope === o.v ? "border-primary bg-primary" : "border-border bg-background hover:border-foreground/20")}>
+                                    <span className={cn("block text-[12px] font-semibold", form.discountScope === o.v ? "text-primary-foreground" : "text-muted-foreground")}>{o.label}</span>
+                                    <span className={cn("block text-[10.5px] mt-0.5", form.discountScope === o.v ? "text-primary-foreground/85" : "text-muted-foreground")}>{o.hint}</span>
                                   </button>
                                 ))}
                               </div>
@@ -1363,7 +1445,15 @@ export function ProposalCreateModal({ onClose, onCreated }: ProposalCreateModalP
                           </div>
                           {/* Spell out the consequence in money. The whole bug was that "£250 off" read
                               as £250 and silently charged £750 less across a 90-day term. */}
-                          {form.type !== "management" ? null : form.managementOption === "upfront" ? (
+                          {retainer ? (
+                            retainer.payments !== 1 && (
+                              <p className="mt-1.5 text-[11px] text-muted-foreground">
+                                {discountScope === "first_payment"
+                                  ? `First payment is ${fmtMoney(firstPaymentTotal, form.currency)}, then ${fmtMoney(billedTotal, form.currency)} each time.`
+                                  : `Every payment is ${fmtMoney(billedTotal, form.currency)}.`}
+                              </p>
+                            )
+                          ) : form.type !== "management" ? null : form.managementOption === "upfront" ? (
                             <p className="mt-1.5 text-[11px] text-muted-foreground">
                               One payment of {fmtMoney(fullTermPreview, form.currency)} for the 90 days. Total saved: {fmtMoney(Math.round((enteredPrice * 3 - fullTermPreview) * 100) / 100, form.currency)}.
                             </p>
@@ -1382,21 +1472,12 @@ export function ProposalCreateModal({ onClose, onCreated }: ProposalCreateModalP
                     {discountOverruns && <p className="mt-2 text-[11px] text-amber-600">Discount can&apos;t be more than the price.</p>}
                   </div>
 
-                  <div className="mt-4">
-                    <label className="block text-xs font-medium text-foreground mb-1.5">{form.type === "management" && !form.autoRenew ? "Term starts" : "Start date"}</label>
+                  {/* A retainer starts when the client signs and pays, so there is no date to pick. */}
+                  {!retainer && <div className="mt-4">
+                    <label className="block text-xs font-medium text-foreground mb-1.5">Start date</label>
                     <input type="date" value={form.startDate} onChange={e => set("startDate", e.target.value)}
                       className="w-full px-3 py-2 text-sm bg-background border border-border rounded-[7px] text-foreground focus:outline-none focus:ring-2 focus:ring-primary/30 focus:border-primary/50" />
-                  </div>
-
-                  {form.type === "management" && form.autoRenew && !form.managementOption && (
-                    <div className="mt-4">
-                      <label className="block text-xs font-medium text-foreground mb-1.5">First subscription charge <span className="text-muted-foreground font-normal">(optional)</span></label>
-                      <input type="date" value={form.subscriptionStartDate} onChange={e => set("subscriptionStartDate", e.target.value)}
-                        max={format(new Date(new Date().setMonth(new Date().getMonth() + 18)), "yyyy-MM-dd")}
-                        className="w-full px-3 py-2 text-sm bg-background border border-border rounded-[7px] text-foreground focus:outline-none focus:ring-2 focus:ring-primary/30 focus:border-primary/50" />
-                      <p className="mt-1.5 text-[11px] text-muted-foreground">When recurring billing starts. Leave blank for the default: one cycle after the start date, or immediately if there is no deposit.</p>
-                    </div>
-                  )}
+                  </div>}
                 </div>
               )}
 
@@ -1407,7 +1488,7 @@ export function ProposalCreateModal({ onClose, onCreated }: ProposalCreateModalP
                   <p className="text-sm text-muted-foreground mb-5">
                     {isSplitSchedule
                       ? `Break the first ${fmtMoney(billedTotal, form.currency)} into portions. The contract starts when the final one clears.`
-                      : form.type === "project" ? `Split ${fmtMoney(billedTotal, form.currency)} into payments.` : `Set the deposit amount and when each payment is due.`}
+                      : `Split ${fmtMoney(billedTotal, form.currency)} into payments.`}
                   </p>
                   {isSplitSchedule ? (
                     <div>
@@ -1446,17 +1527,15 @@ export function ProposalCreateModal({ onClose, onCreated }: ProposalCreateModalP
                       </div>
                       {!splitSumOk && <p role="status" aria-live="polite" className="mt-1.5 text-[11px] text-amber-600">The portions need to add up to the monthly amount ({fmtMoney(billedTotal, form.currency)}).</p>}
                     </div>
-                  ) : form.type === "project" ? (
-                    <ScheduleEditor rows={form.instalments} currencySymbol={currencySymbol} onUpdate={updateInstalment} onAdd={addInstalment} onRemove={removeInstalment} onDistribute={distributeEvenly} total={billedTotal} addLabel="Add payment" />
                   ) : (
-                    <ScheduleEditor rows={form.depositInstalments} currencySymbol={currencySymbol} onUpdate={updateDepositInstalment} onAdd={addDepositInstalment} onRemove={removeDepositInstalment} onDistribute={distributeDepositEvenly} total={form.depositInstalments.reduce((a, i) => a + (i.amount || 0), 0)} addLabel="Add deposit payment" />
+                    <ScheduleEditor rows={form.instalments} currencySymbol={currencySymbol} onUpdate={updateInstalment} onAdd={addInstalment} onRemove={removeInstalment} onDistribute={distributeEvenly} total={billedTotal} addLabel="Add payment" />
                   )}
                 </div>
               )}
 
               {/* ── REVEAL ── */}
               {currentKey === "reveal" && (
-                <Reveal form={form} billedTotal={billedTotal} enteredPrice={enteredPrice} hasDiscount={hasDiscount} discountPct={discountPct} discountAmount={discountAmount} currencySymbol={currencySymbol} previewTerms={previewTerms} reduce={!!reduce} setNotes={(v) => set("notes", v)} error={error} set={set} onCcAdd={addCcEmail} onCcRemove={removeCcEmail} />
+                <Reveal form={form} currencySymbol={currencySymbol} previewTerms={previewTerms} reduce={!!reduce} setNotes={(v) => set("notes", v)} error={error} set={set} onCcAdd={addCcEmail} onCcRemove={removeCcEmail} />
               )}
             </motion.div>
           </AnimatePresence>
@@ -1510,7 +1589,7 @@ export function ProposalCreateModal({ onClose, onCreated }: ProposalCreateModalP
         </div>
         {/* ── RIGHT: the live proposal, building as you go (desktop only) ── */}
         <aside data-r10n-proposal-summary className="hidden md:flex md:flex-col md:w-[432px] md:shrink-0 bg-[#F6F6F2] overflow-y-auto">
-          <LiveSummary form={form} billedTotal={billedTotal} currencySymbol={currencySymbol} previewTerms={previewTerms} reduce={!!reduce} />
+          <LiveSummary form={form} billedTotal={billedTotal} previewTerms={previewTerms} reduce={!!reduce} />
         </aside>
       </motion.div>
     </div>
@@ -1519,8 +1598,8 @@ export function ProposalCreateModal({ onClose, onCreated }: ProposalCreateModalP
 
 /** Read-only live preview of the proposal as it's built. Pure presentation of form state — it
  *  changes no logic. Deepens on the scope/payment steps, shows a running summary elsewhere. */
-function LiveSummary({ form, billedTotal, currencySymbol, previewTerms, reduce }: {
-  form: FormState; billedTotal: number; currencySymbol: string; previewTerms: BillingTerms; reduce: boolean;
+function LiveSummary({ form, billedTotal, previewTerms, reduce }: {
+  form: FormState; billedTotal: number; previewTerms: BillingTerms; reduce: boolean;
 }) {
   const firstName = form.contact ? toTitleCase(form.contact.name) : null;
   const pkg = PACKAGE_TIERS.find(p => p.id === form.selectedPackageId);
@@ -1531,9 +1610,16 @@ function LiveSummary({ form, billedTotal, currencySymbol, previewTerms, reduce }
   // Payment schedule → the vertical timeline.
   type Row = { label: string; sub: string; amount: number };
   const rows: Row[] = [];
-  if (form.type === "management") {
+  const retainer = retainerOf(form);
+  const firstCharge = signupCharge(previewTerms);
+  if (retainer) {
+    const cadence = cadencePhrase(previewTerms.billingInterval, previewTerms.billingIntervalCount);
+    rows.push({ label: retainer.payments === 1 ? "One payment" : "First payment", sub: "at signing", amount: firstCharge });
+    if (retainer.payments == null) rows.push({ label: "Then", sub: cadence === "monthly" ? "same date each month" : cadence, amount: monthly });
+    else if (retainer.payments > 1) rows.push({ label: retainer.payments === 2 ? "Payment 2" : `Payments 2 to ${retainer.payments}`, sub: `${cadence}, each`, amount: monthly });
+  } else if (form.type === "management") {
     if (form.managementOption === "upfront") {
-      rows.push({ label: "Full 90 days", sub: "at signup", amount: monthly * 3 });
+      rows.push({ label: "Full 90 days", sub: "at signup", amount: fullTermTotal(previewTerms) });
     } else {
       if (form.splitFirstPayment && form.firstPaymentPortions.length > 1) {
         form.firstPaymentPortions.forEach((p, i) => rows.push({
@@ -1559,13 +1645,6 @@ function LiveSummary({ form, billedTotal, currencySymbol, previewTerms, reduce }
   const e = num(form.emailCampaigns), s = num(form.smsCampaigns), f = num(form.flowEmails), pu = num(form.popUps);
   const hasDeliverables = !!(e || s || f || pu || form.extras.length);
 
-  const Section = ({ label, children }: { label: string; children: React.ReactNode }) => (
-    <div className="px-6 py-3.5 border-b border-black/[0.055]">
-      <p className="text-[10px] font-semibold uppercase tracking-[0.14em] text-muted-foreground/70 mb-2" style={{ fontFamily: "var(--font-heading)" }}>{label}</p>
-      {children}
-    </div>
-  );
-
   return (
     <motion.div key={form.contact?.id ?? "empty"} initial={reduce ? false : { opacity: 0 }} animate={{ opacity: 1 }} transition={{ duration: 0.3, ease: EASE_OUT }} className="flex flex-col min-h-full">
       <div className="px-6 pt-6 pb-4 border-b border-black/[0.055]">
@@ -1585,7 +1664,7 @@ function LiveSummary({ form, billedTotal, currencySymbol, previewTerms, reduce }
       {firstName && (
         <>
           {(pkg || hasDeliverables) && (
-            <Section label="Scope">
+            <Section label={retainer ? `Scope, ${periodOf(form)}` : "Scope"}>
               {pkg && !pkg.isCustom && (
                 <div className="mb-2">
                   <p className="text-[13px] font-semibold text-foreground leading-tight" style={{ fontFamily: "var(--font-heading)" }}>{pkg.name}</p>
@@ -1612,7 +1691,7 @@ function LiveSummary({ form, billedTotal, currencySymbol, previewTerms, reduce }
             <Section label="Price">
               <div className="flex items-baseline gap-1.5">
                 <span data-r10n-signal-text className="text-[24px] font-bold text-primary tracking-[-0.02em] tabular-nums" style={{ fontFamily: "var(--font-heading)" }}>{money(billedTotal)}</span>
-                <span className="text-[12px] text-muted-foreground">{form.type === "management" ? "/mo" : "total"}</span>
+                <span className="text-[12px] text-muted-foreground">{retainer ? priceSuffix(previewTerms).trim() || "total" : form.type === "management" ? "/mo" : "total"}</span>
               </div>
             </Section>
           )}
@@ -1621,8 +1700,8 @@ function LiveSummary({ form, billedTotal, currencySymbol, previewTerms, reduce }
             <Section label="Payment plan">
               {form.type === "management" && (
                 <p className="text-[12px] font-medium text-foreground mb-3">
-                  {form.managementOption === "upfront" ? "Pay in full" : "Pay every 30 days"}
-                  <span className="text-muted-foreground font-normal"> · {rebillLabel}</span>
+                  {retainer ? (isMonthToMonth(previewTerms) ? "Month to month" : amountBlockLabel(previewTerms)) : form.managementOption === "upfront" ? "Pay in full" : "Pay every 30 days"}
+                  <span className="text-muted-foreground font-normal"> · {retainer ? (retainer.payments == null ? "until cancelled" : "then stops") : rebillLabel}</span>
                 </p>
               )}
               <div className="relative">
@@ -1645,15 +1724,24 @@ function LiveSummary({ form, billedTotal, currencySymbol, previewTerms, reduce }
         </>
       )}
       <div className="flex-1" />
-      {billedTotal > 0 && (
+      {billedTotal > 0 && !(retainer && retainer.payments == null) && (
         <div className="px-6 py-4 border-t border-black/[0.06] bg-white/50">
           <div className="flex items-baseline justify-between gap-2">
-            <span className="text-[10px] font-semibold uppercase tracking-[0.14em] text-muted-foreground/70" style={{ fontFamily: "var(--font-heading)" }}>{form.type === "management" ? "90-day total" : "Total"}</span>
-            <span data-r10n-signal-text className="text-[15px] font-bold text-primary tabular-nums" style={{ fontFamily: "var(--font-heading)" }}>{money(form.type === "management" ? billedTotal * 3 : billedTotal)}</span>
+            <span className="text-[10px] font-semibold uppercase tracking-[0.14em] text-muted-foreground/70" style={{ fontFamily: "var(--font-heading)" }}>{form.type === "management" && !retainer ? "90-day total" : "Total"}</span>
+            <span data-r10n-signal-text className="text-[15px] font-bold text-primary tabular-nums" style={{ fontFamily: "var(--font-heading)" }}>{money(retainer ? firstCharge + monthly * Math.max(0, (retainer.payments ?? 1) - 1) : fullTermTotal(previewTerms))}</span>
           </div>
         </div>
       )}
     </motion.div>
+  );
+}
+
+function Section({ label, children }: { label: string; children: React.ReactNode }) {
+  return (
+    <div className="px-6 py-3.5 border-b border-black/[0.055]">
+      <p className="text-[10px] font-semibold uppercase tracking-[0.14em] text-muted-foreground/70 mb-2" style={{ fontFamily: "var(--font-heading)" }}>{label}</p>
+      {children}
+    </div>
   );
 }
 
@@ -1668,38 +1756,46 @@ function SummaryLine({ label, value }: { label: string; value: string }) {
 
 // ─── Reveal screen ──────────────────────────────────────────────────────────────
 
-function Reveal({ form, billedTotal, enteredPrice, hasDiscount, discountPct, discountAmount, currencySymbol, previewTerms, reduce, setNotes, error, set, onCcAdd, onCcRemove }: {
-  form: FormState; billedTotal: number; enteredPrice: number; hasDiscount: boolean; discountPct: number; discountAmount: number;
+function Reveal({ form, currencySymbol, previewTerms, reduce, setNotes, error, set, onCcAdd, onCcRemove }: {
+  form: FormState;
   currencySymbol: string; previewTerms: BillingTerms; reduce: boolean; setNotes: (v: string) => void; error: string;
   set: <K extends keyof FormState>(key: K, val: FormState[K]) => void; onCcAdd: (raw: string) => void; onCcRemove: (e: string) => void;
 }) {
-  const model = billingModel(previewTerms);
   const firstName = form.contact ? toTitleCase(form.contact.name.split(" ")[0]) : "Client";
-  const dealTitle =
-    form.type === "project"
-      ? (model === "instalment" ? "One-time project · paid in instalments" : "One-time project")
-      : model === "one_time_term"
-        ? `${periodPhrase(form.billingInterval, parseInt(form.billingIntervalCount) || 1)} retainer · paid in full`
-        : model === "monthly_recurring"
-          ? "Monthly retainer"
-          : `Retainer · billed every ${periodPhrase(form.billingInterval, parseInt(form.billingIntervalCount) || 1)}`;
+  const retainer = retainerOf(form);
+  const start = fmtDay(form.startDate || null) ?? "Not set";
+  // Headline, saving and wording all come from the shared billing model, so this review step
+  // shows the figures the client will see.
+  const headline = fullTermTotal(previewTerms);
+  const disc = discountInfo(previewTerms);
+  const oneOff = retainer ? firstPaymentDiscount(previewTerms) : 0;
 
-  // The three "what happens" nodes, derived from the model.
-  const start = fmtDay(form.startDate || null);
+  let dealTitle: string;
   let nodes: { top: string; bot: string }[];
-  if (model === "one_time_term") {
-    nodes = [{ top: "Pays once", bot: start ?? "—" }, { top: "Covers", bot: periodPhrase(form.billingInterval, parseInt(form.billingIntervalCount) || 1) }, { top: "Then", bot: "no renewal" }];
-  } else if (model === "monthly_recurring") {
-    nodes = [{ top: "Bills", bot: "every month" }, { top: "Starts", bot: start ?? "—" }, { top: "Renews", bot: "automatically" }];
-  } else if (model === "recurring") {
-    nodes = [{ top: "Bills", bot: `every ${periodPhrase(form.billingInterval, parseInt(form.billingIntervalCount) || 1)}` }, { top: "Starts", bot: start ?? "—" }, { top: "Renews", bot: "automatically" }];
-  } else if (model === "instalment") {
-    nodes = [{ top: "Pays in", bot: `${form.instalments.length} payments` }, { top: "First", bot: start ?? "—" }, { top: "Total", bot: fmtMoney(billedTotal, form.currency) }];
+  if (retainer) {
+    const single = retainer.payments === 1;
+    dealTitle = isMonthToMonth(previewTerms) ? "Month-to-month retainer" : amountBlockLabel(previewTerms);
+    nodes = [
+      single
+        ? { top: "Covers", bot: periodPhrase(retainer.interval, retainer.count) }
+        : { top: "Bills", bot: cadencePhrase(retainer.interval, retainer.count) },
+      { top: single ? "Payment" : "First payment", bot: "at signing" },
+      { top: "Ends", bot: retainer.payments == null ? "when cancelled" : single ? "no renewal" : `after ${retainer.payments} payments` },
+    ];
+  } else if (form.type === "management") {
+    const upfront = form.managementOption === "upfront";
+    dealTitle = upfront ? "90-day retainer · paid in full" : "90-day retainer · paid every 30 days";
+    nodes = [
+      { top: "Pays", bot: upfront ? "once" : "every 30 days" },
+      { top: "Starts", bot: start },
+      { top: "After 90 days", bot: form.autoRebillMode === "none" ? "stops" : form.autoRebillMode === "monthly" ? "goes monthly" : "re-bills" },
+    ];
+  } else if (form.paymentStructure === "instalment") {
+    dealTitle = "One-time project · paid in instalments";
+    nodes = [{ top: "Pays in", bot: `${form.instalments.length} payments` }, { top: "First", bot: start }, { top: "Total", bot: fmtMoney(headline, form.currency) }];
   } else {
-    nodes = [{ top: "Pays once", bot: fmtMoney(billedTotal, form.currency) }, { top: "Starts", bot: start ?? "—" }, { top: "Then", bot: "complete" }];
-  }
-  if (form.type === "management" && form.hasDeposit) {
-    nodes = [{ top: "Deposit", bot: `${form.depositInstalments.length} payment${form.depositInstalments.length > 1 ? "s" : ""} first` }, ...nodes.slice(1)];
+    dealTitle = "One-time project";
+    nodes = [{ top: "Pays once", bot: fmtMoney(headline, form.currency) }, { top: "Starts", bot: start }, { top: "Then", bot: "complete" }];
   }
 
   const stagger = (i: number) => reduce ? {} : { initial: { opacity: 0, y: 8 }, animate: { opacity: 1, y: 0 }, transition: { delay: 0.15 + i * 0.08, duration: 0.35, ease: [0.22, 1, 0.36, 1] as const } };
@@ -1715,17 +1811,18 @@ function Reveal({ form, billedTotal, enteredPrice, hasDiscount, discountPct, dis
           <p data-r10n-proposal-reveal-eyebrow className="relative text-[10px] font-bold uppercase tracking-[0.16em] text-muted-foreground/70 mb-1.5 truncate px-6">{firstName === "Client" ? "New proposal" : form.contact?.name && toTitleCase(form.contact.name)}</p>
           <p data-r10n-proposal-reveal-deal className="relative text-[13px] font-semibold text-primary/90 mb-4" style={{ fontFamily: "var(--font-heading)" }}>{dealTitle}</p>
 
-          {hasDiscount && <p data-r10n-proposal-hero-strike className="relative text-sm text-muted-foreground/55 line-through tabular-nums leading-none">{fmtMoney(enteredPrice, form.currency)}</p>}
+          {disc && <p data-r10n-proposal-hero-strike className="relative text-sm text-muted-foreground/55 line-through tabular-nums leading-none">{fmtMoney(disc.listAmount, form.currency)}</p>}
           <div data-r10n-proposal-reveal-amount className="relative text-[3.25rem] leading-none font-bold text-foreground tracking-[-0.03em] tabular-nums mt-1" style={{ fontFamily: "var(--font-heading)" }}>
-            <CountUp value={billedTotal} prefix={currencySymbol || ""} animateOn={!reduce} />
+            <CountUp value={headline} prefix={currencySymbol || ""} animateOn={!reduce} />
+            {retainer && priceSuffix(previewTerms) && <span className="text-xl font-semibold tracking-normal text-muted-foreground">{priceSuffix(previewTerms)}</span>}
           </div>
-          {hasDiscount && (
+          {(disc || oneOff > 0) && (
             <motion.div initial={reduce ? false : { opacity: 0, scale: 0.9, y: 4 }} animate={{ opacity: 1, scale: 1, y: 0 }} transition={{ delay: 0.42, ...SPRING_SELECT }}
               data-r10n-proposal-reveal-savechip
               className="relative inline-flex items-center gap-1.5 mt-2.5 px-3 py-1 rounded-full bg-accent-green/10 border border-accent-green/25 overflow-hidden">
               {!reduce && <motion.span initial={{ x: "-130%" }} animate={{ x: "170%" }} transition={{ delay: 0.75, duration: 0.9, ease: EASE_OUT }}
                 className="absolute inset-y-0 w-1/3 bg-gradient-to-r from-transparent via-white/45 to-transparent" />}
-              <span className="relative text-[11px] font-semibold text-accent-green">You save {fmtMoney(discountAmount, form.currency)} · {discountPct}% off</span>
+              <span className="relative text-[11px] font-semibold text-accent-green">{disc ? `You save ${fmtMoney(disc.saved, form.currency)} · ${disc.pct}% off` : `${fmtMoney(oneOff, form.currency)} off the first payment`}</span>
             </motion.div>
           )}
         </div>

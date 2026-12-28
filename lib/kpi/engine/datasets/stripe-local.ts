@@ -7,7 +7,7 @@
  * dates are timestamptz → .getTime() reproduces the live `created * 1000` epoch-ms.
  */
 import type Stripe from "stripe";
-import { and, gte, lt, inArray, eq, isNotNull } from "drizzle-orm";
+import { and, gte, lt, inArray, eq, isNotNull, isNull, or } from "drizzle-orm";
 import { db } from "@/lib/db";
 import { localStripeCharges, localStripeInvoices, localStripeSubscriptions, localStripeRefunds, proposals } from "@/lib/db/schema";
 import type { LoadCtx, RawRow } from "../types";
@@ -95,7 +95,7 @@ export async function loadSubscriptionsLocal(_ctx: LoadCtx): Promise<RawRow[]> {
     const p = await db()
       .select({ stripeSubscriptionId: proposals.stripeSubscriptionId })
       .from(proposals)
-      .where(and(eq(proposals.autoRenew, false), isNotNull(proposals.stripeSubscriptionId)));
+      .where(and(eq(proposals.autoRenew, false), isNotNull(proposals.stripeSubscriptionId), or(isNull(proposals.termPayments), eq(proposals.termPayments, 1))));
     for (const r of p) if (r.stripeSubscriptionId) prepaidIds.add(r.stripeSubscriptionId);
   } catch (e) {
     console.error("[kpi/datasets/stripe-local.subscriptions] prepaid join failed:", e);

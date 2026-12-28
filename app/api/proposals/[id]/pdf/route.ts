@@ -3,7 +3,7 @@ import { db } from "@/lib/db";
 import { proposals, proposalInstalments } from "@/lib/db/schema";
 import { eq } from "drizzle-orm";
 import { generateAgreementPdf } from "@/lib/pdf/render";
-import { resolveProposalContent } from "@/lib/proposals/templates";
+import { proposalPdfInput } from "@/lib/pdf/proposal-pdf-input";
 import sharp from "sharp";
 
 export const dynamic = "force-dynamic";
@@ -43,44 +43,9 @@ export async function GET(
             .where(eq(proposalInstalments.proposalId, id))
         : [];
 
-    // Terms + acceptance come from the effective per-proposal content
-    // (snapshot -> template -> defaults), the single source of truth shared with the web page.
-    const content = await resolveProposalContent(proposal);
-
-    const pdfBuffer = await generateAgreementPdf({
-      id: proposal.id,
-      title: proposal.title,
-      type: proposal.type,
-      contactName: proposal.contactName,
-      contactEmail: proposal.contactEmail,
-      totalAmount: proposal.totalAmount,
-      currency: proposal.currency,
-      serviceDescription: proposal.serviceDescription,
-      paymentStructure: proposal.paymentStructure,
-      billingInterval: proposal.billingInterval,
-      billingIntervalCount: proposal.billingIntervalCount,
-      autoRenew: proposal.autoRenew,
-      listAmount: proposal.listAmount,
-      discountType: proposal.discountType,
-      discountValue: proposal.discountValue,
-      discountScope: proposal.discountScope,
-      startDate: proposal.startDate,
-      // 90-Day Management billing display fields.
-      managementOption: proposal.managementOption,
-      autoRebillMode: proposal.autoRebillMode,
-      firstPaymentSplit: proposal.firstPaymentSplit as Array<{ amount: number; offsetDays?: number }> | null,
-      contractStartAt: proposal.contractStartAt,
-      scheduleSnapshot: proposal.scheduleSnapshot,
-      endDate: proposal.endDate,
-      signedAt: proposal.signedAt,
-      instalments,
-      agreementTerms: content.terms,
-      acceptance: content.acceptance,
-      deliverables: proposal.deliverables,
-      scopeIntro: content.scopeIntro,
-      serviceLabel: content.serviceLabel,
-      signatureData: await normalizeSignature(proposal.signatureData),
-    });
+    const pdfBuffer = await generateAgreementPdf(
+      await proposalPdfInput(proposal, instalments, { signatureData: await normalizeSignature(proposal.signatureData) }),
+    );
 
     const filename = `kracked-retention-agreement-${proposal.contactName.toLowerCase().replace(/\s+/g, "-")}.pdf`;
 

@@ -288,11 +288,11 @@ export const stripeSubscriptions: DatasetDef = {
       try {
         const { db } = await import("@/lib/db");
         const { proposals } = await import("@/lib/db/schema");
-        const { and, eq, isNotNull } = await import("drizzle-orm");
+        const { and, eq, isNotNull, isNull, or } = await import("drizzle-orm");
         const rows = await db()
           .select({ stripeSubscriptionId: proposals.stripeSubscriptionId })
           .from(proposals)
-          .where(and(eq(proposals.autoRenew, false), isNotNull(proposals.stripeSubscriptionId)));
+          .where(and(eq(proposals.autoRenew, false), isNotNull(proposals.stripeSubscriptionId), or(isNull(proposals.termPayments), eq(proposals.termPayments, 1))));
         for (const r of rows) if (r.stripeSubscriptionId) prepaidIds.add(r.stripeSubscriptionId);
       } catch (e) {
         console.error("[kpi/datasets/stripe.subscriptions] prepaid join failed:", e);

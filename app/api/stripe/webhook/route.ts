@@ -1,35 +1,25 @@
 import { NextRequest, NextResponse } from "next/server";
 import { db } from "@/lib/db";
-import { proposals, proposalInstalments, stripeEvents, agreementTemplates, tasks, users, localStripeInvoices } from "@/lib/db/schema";
-import { eq, and, ne, isNull, notInArray, gt } from "drizzle-orm";
+import { proposals, proposalInstalments, stripeEvents, tasks, users, localStripeInvoices } from "@/lib/db/schema";
+import { eq, and, ne, isNull, inArray, notInArray, gt, or } from "drizzle-orm";
 import { stripe } from "@/lib/stripe/client";
 import type Stripe from "stripe";
 import { syncStripeEventToMirror } from "@/lib/stripe/sync";
 import { generateAgreementPdf } from "@/lib/pdf/render";
+import { proposalPdfInput } from "@/lib/pdf/proposal-pdf-input";
+import { signupCharge, type BillingTerms } from "@/lib/proposals/billing";
 import { sendPaymentReceiptEmail, sendRenderedEmail } from "@/lib/email/resend";
 import { renderTransactional } from "@/lib/reminders/transactional";
 import { dispatchWorkflowEvent, buildProposalPayload } from "@/lib/workflows/triggers";
 import { settleDeposits } from "@/lib/proposals/deposit-billing";
 import { issueNextInstalmentInvoice, authoriseFutureCharges } from "@/lib/proposals/instalment-billing";
 import { fulfillNinetyDayCheckout } from "@/lib/proposals/ninety-day-fulfillment";
+import { RETAINER_KIND } from "@/lib/proposals/retainer-billing";
+import { endRetainer, fulfillRetainerPayment, syncRetainerCancellation } from "@/lib/proposals/retainer-fulfillment";
 import { MONTHS_IN_TERM } from "@/lib/proposals/ninety-day-billing";
 import { postToSalesChannel } from "@/lib/proposals/slack-notify";
 import { PAID_TERMINAL_STATUSES } from "@/lib/proposals/status";
 import { routeToCloser } from "@/lib/proposals/credit";
-
-const DEFAULT_MANAGEMENT_TERMS = `**Service Collaboration & Cooperation**
-
-To maintain a fair and healthy long-term relationship, Kracked Retention reserves the right to temporarily **pause services** if cooperation or communication from the Client prevents effective service delivery.
-
----
-
-**Governing Law**
-
-This Agreement is governed by the laws of the State of Tennessee.`;
-
-const DEFAULT_PROJECT_TERMS = `**Terms of Sale**
-
-All sales are final and non-refundable. This Agreement is governed by the laws of the State of Tennessee.`;
 
 /** Convert a client name into a Slack-safe channel slug, e.g. "Gage Flesher" → "gage-flesher" */
 function toChannelSlug(name: string): string {
@@ -61,7 +51,7 @@ function toChannelSlug(name: string): string {
  * Keyed on the task we would create, so it is correct even for tasks created by an older code
  * path, and it needs no new column.
  */
-async function createOnboardingTasksOnce(proposalId: string) {
+async function createOnboardingTasksOnce(proposalId: string, { skipOldSignatures = true } = {}) {
   const [proposal] = await db()
     .select({ contactName: proposals.contactName, signedAt: proposals.signedAt })
     .from(proposals)
@@ -81,7 +71,7 @@ async function createOnboardingTasksOnce(proposalId: string) {
   const signedDaysAgo = proposal.signedAt
     ? (Date.now() - proposal.signedAt.getTime()) / 86_400_000
     : 0;
-  if (signedDaysAgo > SIGNED_LONG_AGO_DAYS) {
+  if (skipOldSignatures && signedDaysAgo > SIGNED_LONG_AGO_DAYS) {
     console.log(
       `[webhook] ${proposal.contactName} signed ${Math.round(signedDaysAgo)} days ago; ` +
         `final payment landed now, so no onboarding tasks created`,
@@ -167,40 +157,7 @@ async function sendReceiptForProposal(proposalId: string) {
           .where(eq(proposalInstalments.proposalId, proposalId))
       : [];
 
-  const [template] = await db()
-    .select()
-    .from(agreementTemplates)
-    .where(eq(agreementTemplates.type, proposal.type))
-    .limit(1);
-
-  const agreementTerms =
-    template?.body ??
-    (proposal.type === "management" ? DEFAULT_MANAGEMENT_TERMS : DEFAULT_PROJECT_TERMS);
-
-  const pdfBuffer = await generateAgreementPdf({
-    id: proposal.id,
-    title: proposal.title,
-    type: proposal.type,
-    contactName: proposal.contactName,
-    contactEmail: proposal.contactEmail,
-    totalAmount: proposal.totalAmount,
-    currency: proposal.currency,
-    serviceDescription: proposal.serviceDescription,
-    paymentStructure: proposal.paymentStructure,
-    billingInterval: proposal.billingInterval,
-    billingIntervalCount: proposal.billingIntervalCount,
-    autoRenew: proposal.autoRenew,
-    listAmount: proposal.listAmount,
-    discountType: proposal.discountType,
-    discountValue: proposal.discountValue,
-    discountScope: proposal.discountScope,
-    startDate: proposal.startDate,
-    endDate: proposal.endDate,
-    signedAt: proposal.signedAt,
-    instalments,
-    agreementTerms,
-    signatureData: proposal.signatureData,
-  });
+  const pdfBuffer = await generateAgreementPdf(await proposalPdfInput(proposal, instalments));
 
   // Prefer the editable "payment_receipt" template; fall back to the built-in receipt.
   // Both keep the signed-agreement PDF attached and copy Gage.
@@ -215,12 +172,24 @@ async function sendReceiptForProposal(proposalId: string) {
         contactName: proposal.contactName,
         contactEmail: proposal.contactEmail,
         title: proposal.title,
-        totalAmount: proposal.totalAmount,
+        // What was actually taken, not the monthly rate of a term paid in one go.
+        totalAmount: signupCharge(proposal as unknown as BillingTerms),
         currency: proposal.currency,
       },
       pdfBuffer
     );
   }
+}
+
+/** Everything that follows a retainer's first payment. Only the caller that claimed it runs this. */
+function onRetainerWon(proposalId: string, stripeInvoiceId?: string) {
+  sendReceiptForProposal(proposalId).catch((e) => console.error("[webhook] Receipt email failed:", e));
+  // A 90-day client moving to a retainer already has their Slack channels. A client who took a while
+  // to pay does not, so the age of the signature is no reason to skip them.
+  createOnboardingTasksOnce(proposalId, { skipOldSignatures: false }).catch(() => {});
+  buildProposalPayload(proposalId, stripeInvoiceId ? { stripeInvoiceId } : undefined)
+    .then((payload) => dispatchWorkflowEvent("proposal.paid", payload))
+    .catch(() => {});
 }
 
 export const dynamic = "force-dynamic";
@@ -454,6 +423,17 @@ export async function POST(req: NextRequest) {
             return null;
           })();
 
+          // Custom retainer: first payment or renewal, handled completely here.
+          // The invoice carries its subscription's metadata, so other deals skip the lookup.
+          const subMeta = obj.parent?.subscription_details?.metadata;
+          if (invoiceSubscriptionId && (!subMeta || subMeta.billing_kind === RETAINER_KIND)) {
+            const retainer = await fulfillRetainerPayment(stripe(), invoiceSubscriptionId, true);
+            if (retainer.handled) {
+              if (retainer.claimed) onRetainerWon(retainer.proposalId, stripeInvoiceId);
+              break;
+            }
+          }
+
           // ── GUARD: a 90-day "spread" term is collected over THREE invoices ───────────────
           // Marking the proposal paid on a mid-term invoice would end the deal in the data
           // model while the client is still being billed, email them a receipt mid-term, and
@@ -507,6 +487,16 @@ export async function POST(req: NextRequest) {
             .returning({ id: proposals.id });
           let matchedId: string | null = byInvoice[0]?.id ?? null;
 
+          // A RENEWAL of a deal we already know is paid says nothing about any other deal. Without
+          // this it fell through to customer + amount below, and month 2 of a $1,500 retainer could
+          // mark a DIFFERENT unpaid $1,500 proposal for the same client as paid.
+          if (!matchedId && invoiceSubscriptionId && obj.billing_reason !== "subscription_create") {
+            const [owner] = await db().select({ id: proposals.id }).from(proposals)
+              .where(and(eq(proposals.stripeSubscriptionId, invoiceSubscriptionId), inArray(proposals.status, PAID_TERMINAL_STATUSES)))
+              .limit(1);
+            if (owner) break;
+          }
+
           // 2) the invoice's subscription carries the proposal_id
           if (!matchedId && invoiceSubscriptionId) {
             try {
@@ -537,7 +527,14 @@ export async function POST(req: NextRequest) {
             const candidates = await db()
               .select()
               .from(proposals)
-              .where(and(eq(proposals.stripeCustomerId, custId), notInArray(proposals.status, PAID_TERMINAL_STATUSES)));
+              .where(and(
+                eq(proposals.stripeCustomerId, custId),
+                notInArray(proposals.status, PAID_TERMINAL_STATUSES),
+                // A retainer's payment always names its proposal, so a guess by amount can only be
+                // wrong: an existing client's old $1,500 subscription would mark their new, unpaid
+                // $1,500 retainer as paid and stop them ever being charged for it.
+                or(isNull(proposals.managementOption), ne(proposals.managementOption, "retainer")),
+              ));
             const byAmount = candidates.filter((p) => Math.abs((p.totalAmount ?? 0) - amountDollars) < 0.5);
             if (byAmount.length === 1) {
               await db()
@@ -589,6 +586,14 @@ export async function POST(req: NextRequest) {
             // Falling through is unsafe for 90-day (the legacy path would mis-handle it); stop here.
             break;
           }
+        }
+        if (sessionMeta.billing_kind === RETAINER_KIND) {
+          const subId = typeof session.subscription === "string" ? session.subscription : session.subscription?.id;
+          if (subId) {
+            const retainer = await fulfillRetainerPayment(stripe(), subId, session.payment_status === "paid");
+            if (retainer.handled && retainer.claimed) onRetainerWon(retainer.proposalId);
+          }
+          break;
         }
         if (sessionMeta.proposal_id) {
           const subId = typeof session.subscription === "string" ? session.subscription : null;
@@ -724,6 +729,10 @@ export async function POST(req: NextRequest) {
         // We record cancelledAt immediately so MRR drops on cancellation day,
         // not at the end of the billing cycle.
         const sub = event.data.object as Stripe.Subscription;
+        if (sub.metadata?.billing_kind === RETAINER_KIND) {
+          await syncRetainerCancellation(await stripe().subscriptions.retrieve(sub.id));
+          break;
+        }
         if (sub.cancel_at_period_end) {
           // A prepaid term (auto-renew OFF) is SET to cancel at period end by design —
           // that is not an early cancellation, so it must not stamp cancelledAt (which
@@ -754,6 +763,7 @@ export async function POST(req: NextRequest) {
         // "term is over" signal. Authoritative and needs no invoice-counting guesswork beyond
         // confirming the money actually arrived.
         const sub = event.data.object as Stripe.Subscription;
+        if (await endRetainer(sub)) break;
         const [spread] = await db()
           .select({
             id: proposals.id, contactName: proposals.contactName, status: proposals.status,

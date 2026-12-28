@@ -33,6 +33,9 @@ import {
   amountBlockLabel,
   fullTermTotal,
   termMultiplier,
+  isRetainer,
+  paymentMethodLabel,
+  deliverablePeriod,
   managementSchedule,
   billingAnchor,
   type BillingTerms,
@@ -77,6 +80,7 @@ interface ProposalData {
   subscriptionStartDate?: string | null;
   // 90-Day Management billing display fields.
   managementOption?: string | null;
+  termPayments?: number | null;
   autoRebillMode?: string | null;
   firstPaymentSplit?: Array<{ amount: number; offsetDays?: number }> | null;
   contractStartAt?: string | null;
@@ -324,16 +328,16 @@ const DELIVERABLE_GROUPS: { key: DeliverableGroup; label: string }[] = [
   { key: "custom", label: "Additional" },
 ];
 
-function CountStat({ value, label }: { value: number; label: string }) {
+function CountStat({ value, label, period }: { value: number; label: string; period?: string | null }) {
   return (
     <div className="flex items-baseline gap-1.5 rounded-lg border border-foreground/10 bg-foreground/[0.03] px-3 py-1.5">
       <span className="text-base font-bold text-foreground tabular-nums">{value}</span>
-      <span className="text-xs text-foreground/60">{label}</span>
+      <span className="text-xs text-foreground/60">{label}{period ? ` ${period}` : ""}</span>
     </div>
   );
 }
 
-function DeliverablesDisplay({ deliverables }: { deliverables: Deliverables }) {
+function DeliverablesDisplay({ deliverables, period }: { deliverables: Deliverables; period?: string | null }) {
   const emails = deliverables.emails ?? 0;
   const popUps = deliverables.popUps ?? 0;
   const hasCounts = emails > 0 || popUps > 0;
@@ -347,8 +351,8 @@ function DeliverablesDisplay({ deliverables }: { deliverables: Deliverables }) {
     <div className="space-y-4">
       {hasCounts && (
         <div className="flex flex-wrap gap-2.5">
-          {emails > 0 && <CountStat value={emails} label={emails === 1 ? "Email campaign / flow" : "Email campaigns + flows"} />}
-          {popUps > 0 && <CountStat value={popUps} label={popUps === 1 ? "Pop-up redesign" : "Pop-up redesigns"} />}
+          {emails > 0 && <CountStat value={emails} label={emails === 1 ? "Email campaign / flow" : "Email campaigns + flows"} period={period} />}
+          {popUps > 0 && <CountStat value={popUps} label={popUps === 1 ? "Pop-up redesign" : "Pop-up redesigns"} period={period} />}
         </div>
       )}
       {populated.map((g) => (
@@ -475,9 +479,11 @@ function CountEditor({ label, value, onChange }: { label: string; value: number;
 function DeliverablesEditor({
   deliverables,
   proposalId,
+  period,
 }: {
   deliverables: Deliverables | null;
   proposalId: string;
+  period?: string | null;
 }) {
   // Local working copy; the server normalizes and re-orders on save, then the query refetch
   // reconciles. We keep edits snappy by mutating locally and autosaving the whole blob.
@@ -553,12 +559,12 @@ function DeliverablesEditor({
       {/* Counts */}
       <div className="flex flex-wrap items-center gap-2.5">
         <CountEditor
-          label="Email campaigns + flows"
+          label={`Email campaigns + flows${period ? ` ${period}` : ""}`}
           value={draft.emails ?? 0}
           onChange={(n) => commit({ ...draft, emails: n || null })}
         />
         <CountEditor
-          label="Pop-up redesigns"
+          label={`Pop-up redesigns${period ? ` ${period}` : ""}`}
           value={draft.popUps ?? 0}
           onChange={(n) => commit({ ...draft, popUps: n || null })}
         />
@@ -801,10 +807,12 @@ function StatusScreen({
   title,
   message,
   color = "muted",
+  action,
 }: {
   icon: React.ElementType;
   title: string;
   message: string;
+  action?: { href: string; label: string };
   color?: "muted" | "green" | "amber" | "red";
 }) {
   const colorMap = {
@@ -821,6 +829,14 @@ function StatusScreen({
         </div>
         <h1 className="text-xl font-bold text-foreground mb-2" style={{ fontFamily: "var(--font-heading)" }}>{title}</h1>
         <p className="text-sm text-muted-foreground leading-relaxed">{message}</p>
+        {action && (
+          <a
+            href={action.href}
+            className="mt-5 inline-flex items-center justify-center rounded-[8px] bg-primary px-5 py-3 text-sm font-semibold text-primary-foreground transition-colors hover:bg-primary/90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40 focus-visible:ring-offset-2"
+          >
+            {action.label}
+          </a>
+        )}
       </div>
     </div>
   );
@@ -1071,12 +1087,12 @@ function PricingTable({ proposal }: { proposal: ProposalData }) {
         <div className="px-4 py-3 flex items-center justify-between border-b border-foreground/10">
           <span className="text-xs font-semibold text-foreground/60 uppercase tracking-wide">Invoice Date</span>
           <span className="font-medium text-foreground" suppressHydrationWarning>
-            {fmtDate(billingAnchor(terms)) ?? fmtDate(new Date())}
+            {fmtDate(billingAnchor(terms)) ?? (isRetainer(terms) ? "On signing" : fmtDate(new Date()))}
           </span>
         </div>
         <div className="px-4 py-3">
           <span className="text-xs font-semibold text-foreground/60 uppercase tracking-wide block mb-1">Payment</span>
-          <span className="text-foreground/80">Invoice via Stripe, Bank Transfer, or Zelle</span>
+          <span className="text-foreground/80">{paymentMethodLabel(terms, "Invoice via Stripe, Bank Transfer, or Zelle")}</span>
         </div>
       </div>
 
@@ -1091,10 +1107,10 @@ function PricingTable({ proposal }: { proposal: ProposalData }) {
         <tbody>
           <tr>
             <td className="border border-foreground/20 px-3 py-2 font-medium text-foreground" suppressHydrationWarning>
-              {fmtDate(billingAnchor(terms)) ?? fmtDate(new Date())}
+              {fmtDate(billingAnchor(terms)) ?? (isRetainer(terms) ? "On signing" : fmtDate(new Date()))}
             </td>
             <td className="border border-foreground/20 px-3 py-2 text-foreground/80">
-              Invoice via Stripe, Bank Transfer, or Zelle
+              {paymentMethodLabel(terms, "Invoice via Stripe, Bank Transfer, or Zelle")}
             </td>
           </tr>
         </tbody>
@@ -1890,11 +1906,13 @@ function ContentRatesDisplay({ rates }: { rates: AdditionalRate[] }) {
 /** Inline numeric pricing editor: total + optional discount (list price, percent|fixed). */
 function PricingEditor({ proposal }: { proposal: ProposalData }) {
   const { schedule } = useAutosave(proposal.id);
-  const disc = discountInfo(proposal as BillingTerms);
+  // A first-payment discount leaves the price whole, so there is no list price to show or edit.
+  const oneOff = proposal.discountScope === "first_payment";
+  const discounted = oneOff ? !!proposal.discountValue : !!discountInfo(proposal as BillingTerms);
   const suffix = priceSuffix(proposal as BillingTerms);
 
   const [total, setTotal] = useState(String(proposal.totalAmount));
-  const [hasDiscount, setHasDiscount] = useState(!!disc);
+  const [hasDiscount, setHasDiscount] = useState(discounted);
   const [list, setList] = useState(String(proposal.listAmount ?? ""));
   const [dType, setDType] = useState<"percent" | "fixed">(
     proposal.discountType === "fixed" ? "fixed" : "percent",
@@ -1906,7 +1924,7 @@ function PricingEditor({ proposal }: { proposal: ProposalData }) {
   useEffect(() => {
     if (editingRef.current) return;
     setTotal(String(proposal.totalAmount));
-    setHasDiscount(!!disc);
+    setHasDiscount(discounted);
     setList(String(proposal.listAmount ?? ""));
     setDType(proposal.discountType === "fixed" ? "fixed" : "percent");
     setDValue(String(proposal.discountValue ?? ""));
@@ -1924,8 +1942,8 @@ function PricingEditor({ proposal }: { proposal: ProposalData }) {
     const totalNum = parseFloat(t);
     if (!Number.isFinite(totalNum) || totalNum <= 0) return; // let the field settle first
     const body: Record<string, unknown> = { totalAmount: totalNum };
-    if (hd && l && dv) {
-      body.listAmount = parseFloat(l);
+    if (hd && dv && (oneOff || l)) {
+      body.listAmount = oneOff ? totalNum : parseFloat(l);
       body.discountType = dt;
       body.discountValue = parseFloat(dv);
     } else {
@@ -1966,12 +1984,12 @@ function PricingEditor({ proposal }: { proposal: ProposalData }) {
           onChange={(e) => { setHasDiscount(e.target.checked); save({ hasDiscount: e.target.checked }, true); }}
           className="h-3.5 w-3.5 accent-[var(--color-signal,#2563EB)]"
         />
-        Show a discount (struck-through list price)
+        {oneOff ? "Discount the first payment" : "Show a discount (struck-through list price)"}
       </label>
 
       {hasDiscount && (
         <div className="flex flex-wrap items-center gap-3 pl-5">
-          <div className="flex items-center gap-1">
+          {!oneOff && <div className="flex items-center gap-1">
             <span className="text-[11px] text-foreground/50">List $</span>
             <input
               type="number" min={0} step="0.01" value={list}
@@ -1980,7 +1998,7 @@ function PricingEditor({ proposal }: { proposal: ProposalData }) {
               onChange={(e) => { setList(e.target.value); save({ list: e.target.value }); }}
               className={numCls}
             />
-          </div>
+          </div>}
           <div className="flex items-center gap-1">
             <select
               value={dType}
@@ -2001,7 +2019,9 @@ function PricingEditor({ proposal }: { proposal: ProposalData }) {
         </div>
       )}
       <p className="text-[11px] text-foreground/45">
-        The server validates and recomputes the discount; a discount only shows when the list price is above the total.
+        {oneOff
+          ? "Comes off the first payment only. Every later payment is the full price."
+          : "The server validates and recomputes the discount; a discount only shows when the list price is above the total."}
       </p>
     </div>
   );
@@ -2090,7 +2110,7 @@ export function ProposalSigningPage({ token, preview = false }: { token: string;
   const today = format(new Date(), "MM/dd/yyyy");
 
   const { data, isLoading, isError } = useQuery<
-    { preview?: boolean; proposal: ProposalData } | { status: string; title?: string }
+    { preview?: boolean; proposal: ProposalData } | { status: string; title?: string; payUrl?: string }
   >({
     queryKey: ["public-proposal", token, preview],
     queryFn: () =>
@@ -2163,6 +2183,15 @@ export function ProposalSigningPage({ token, preview = false }: { token: string;
       past_due: { icon: AlertTriangle, title: "Payment issue", message: "A scheduled payment didn't go through. Please contact us so we can sort it out.", color: "amber" },
       lost: { icon: AlertTriangle, title: "Proposal closed", message: "This proposal is no longer active.", color: "muted" },
     };
+    if (data.status === "signed" && data.payUrl) {
+      // Stripe sends the client back here a moment before it tells us they paid.
+      const justPaid = new URLSearchParams(window.location.search).get("payment") === "success";
+      return justPaid ? (
+        <StatusScreen icon={Check} title="Payment received" message="Thank you! Your agreement is signed and your retainer is starting. A receipt is on its way by email." color="green" />
+      ) : (
+        <StatusScreen icon={Check} title="Signed. Payment is next" message="Your agreement is signed. Make your first payment to start your retainer." color="green" action={{ href: data.payUrl, label: "Go to payment" }} />
+      );
+    }
     const s = statusMap[data.status] ?? { icon: AlertTriangle, title: "Unavailable", message: "This proposal is not currently available.", color: "muted" as const };
     return <StatusScreen icon={s.icon} title={s.title} message={s.message} color={s.color} />;
   }
@@ -2464,10 +2493,10 @@ export function ProposalSigningPage({ token, preview = false }: { token: string;
               !proposal.deliverables?.items?.length && proposal.serviceDescription ? (
                 <InlineEditScope value={proposal.serviceDescription} proposalId={proposal.id} />
               ) : (
-                <DeliverablesEditor deliverables={proposal.deliverables ?? null} proposalId={proposal.id} />
+                <DeliverablesEditor deliverables={proposal.deliverables ?? null} proposalId={proposal.id} period={deliverablePeriod(proposal as BillingTerms)} />
               )
             ) : proposal.deliverables && proposal.deliverables.items.length > 0 ? (
-              <DeliverablesDisplay deliverables={proposal.deliverables} />
+              <DeliverablesDisplay deliverables={proposal.deliverables} period={deliverablePeriod(proposal as BillingTerms)} />
             ) : proposal.serviceDescription ? (
               <ScopeDisplay text={proposal.serviceDescription} />
             ) : content ? (
@@ -2515,10 +2544,14 @@ export function ProposalSigningPage({ token, preview = false }: { token: string;
                 <PricingEditor proposal={proposal} />
                 {/* Dates — invoice/start date and (project) end date live on the proposal. */}
                 <div className="flex flex-wrap items-center gap-4 rounded-[10px] border border-dashed border-[var(--color-signal,#2563EB)]/25 bg-[var(--color-signal,#2563EB)]/[0.03] p-3 text-sm text-foreground/80">
-                  <label className="flex items-center gap-2">
-                    <span className="text-xs font-bold uppercase tracking-wide text-foreground/60">Invoice / Start date</span>
-                    <ContentDateEditor value={proposal.startDate} proposalId={proposal.id} field="startDate" />
-                  </label>
+                  {isRetainer(proposal as BillingTerms) ? (
+                    <span>Starts when the client signs and makes their first payment.</span>
+                  ) : (
+                    <label className="flex items-center gap-2">
+                      <span className="text-xs font-bold uppercase tracking-wide text-foreground/60">Invoice / Start date</span>
+                      <ContentDateEditor value={proposal.startDate} proposalId={proposal.id} field="startDate" />
+                    </label>
+                  )}
                   {!isManagement && (
                     <label className="flex items-center gap-2">
                       <span className="text-xs font-bold uppercase tracking-wide text-foreground/60">End date</span>
@@ -2741,6 +2774,9 @@ export function ProposalSigningPage({ token, preview = false }: { token: string;
                         style={{ fontFamily: "var(--font-heading)" }}
                       >
                         {fmtAmount(fullTermTotal(terms), proposal.currency)}
+                        {isRetainer(terms) && priceSuffix(terms) && (
+                          <span className="text-base font-medium text-muted-foreground">{priceSuffix(terms)}</span>
+                        )}
                       </p>
                       {disc && (
                         <p className="text-xs font-semibold text-green-700 mt-0.5">

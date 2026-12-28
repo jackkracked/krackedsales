@@ -1,7 +1,7 @@
 import { db } from "@/lib/db";
 import { proposals, slackSettings, users } from "@/lib/db/schema";
 import { and, eq, isNull } from "drizzle-orm";
-import { amountBlockLabel } from "@/lib/proposals/billing";
+import { amountBlockLabel, isRetainer, priceSuffix, signupCharge } from "@/lib/proposals/billing";
 import { routeToCloser } from "@/lib/proposals/credit";
 
 /**
@@ -22,6 +22,11 @@ const INTERVAL_SUFFIX: Record<string, string> = {
   quarter: "/qtr",
   year: "/yr",
 };
+
+/** Client-supplied text for a Slack message. Unescaped, a name like "<!channel>" would ping everyone. */
+export function slackSafe(text: string): string {
+  return text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
 
 /** "$6,000", whole-dollar when even, else 2dp. */
 function formatMoney(amount: number, currency: string): string {
@@ -50,8 +55,9 @@ function formatValue(p: Pick<ProposalRow, "totalAmount" | "currency" | "paymentS
 }
 
 /** Label for the money collected right now: a deposit, the first month, or a one-off. */
-function paidNowLabel(p: Pick<ProposalRow, "hasDeposit" | "paymentStructure">): string {
+function paidNowLabel(p: Pick<ProposalRow, "hasDeposit" | "paymentStructure" | "managementOption" | "termPayments">): string {
   if (p.hasDeposit) return "Deposit";
+  if (p.managementOption === "retainer") return p.termPayments === 1 ? "Paid" : "First payment";
   if (p.paymentStructure === "subscription") return "First month";
   return "Paid";
 }
@@ -291,8 +297,8 @@ export async function notifyProposalSlack(kind: "signed" | "paid", proposalId: s
       contactName: p.contactName || "New client",
       packageLabel: amountBlockLabel(p),
       paidLabel: paidNowLabel(p),
-      amount: formatMoney(amountPaidNow(p), p.currency),
-      value: formatValue(p),
+      amount: formatMoney(isRetainer(p) ? signupCharge(p) : amountPaidNow(p), p.currency),
+      value: isRetainer(p) ? `${formatMoney(p.totalAmount, p.currency)}${priceSuffix(p)}` : formatValue(p),
       rep,
     });
 

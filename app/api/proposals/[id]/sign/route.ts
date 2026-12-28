@@ -8,7 +8,9 @@ import { createUpfrontCheckout, createSpreadCheckout, createSpreadSubscriptionCh
 import { firstPaymentDiscount, type BillingTerms } from "@/lib/proposals/billing";
 import { postToSalesChannel } from "@/lib/proposals/slack-notify";
 import { generateAgreementPdf } from "@/lib/pdf/render";
-import { resolveProposalContent } from "@/lib/proposals/templates";
+import { proposalPdfInput } from "@/lib/pdf/proposal-pdf-input";
+import { APP_ORIGIN } from "@/lib/proposals/origin";
+import { isRetainerRow, retainerPayUrl, startRetainerCheckout } from "@/lib/proposals/retainer-fulfillment";
 import { sendSignedAgreementEmail } from "@/lib/email/resend";
 import { dispatchWorkflowEvent } from "@/lib/workflows/triggers";
 import sharp from "sharp";
@@ -67,10 +69,7 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
     // Always resolve an ABSOLUTE base URL. A missing Origin header would otherwise make the
     // Stripe redirect/success URLs relative, which Stripe rejects — silently forcing the
     // Payment Link back to a 24h Checkout Session (the exact stranding bug we're fixing).
-    const origin =
-      process.env.NEXT_PUBLIC_APP_URL ||
-      req.headers.get("origin") ||
-      "https://kracked-sales.vercel.app";
+    const origin = APP_ORIGIN;
     // ── Record the signature FIRST. A Stripe hiccup must NEVER block a client from signing
     //    (that is the exact failure that killed July). Payment setup happens next, best-effort.
     await db()
@@ -89,6 +88,8 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
     //    If anything fails we alert #kracked-ai-sales and carry on — the signature is saved and
     //    the client sees success; the team follows up manually.
     let hostedUrl: string | null = null;
+    // The link to store and email, when it differs from where the client goes right now.
+    let durableUrl: string | null = null;
 
     /** Remember the one-off discount coupon, so a resumed or re-signed checkout REUSES it instead
      *  of minting a second one and stacking two discounts on the same deal. */
@@ -114,7 +115,14 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
           proposal.stripeCustomerId = customerId;
         }
 
-        if (proposal.paymentStructure === "single") {
+        if (isRetainerRow(proposal)) {
+          // Store the lasting link BEFORE calling Stripe: if this Checkout fails to open, the
+          // reminder emails still carry a link that will work once the cause is fixed.
+          durableUrl = retainerPayUrl(origin, proposal.token);
+          await db().update(proposals).set({ stripeHostedUrl: durableUrl }).where(eq(proposals.id, id));
+          hostedUrl = await startRetainerCheckout(stripe(), proposal, origin);
+
+        } else if (proposal.paymentStructure === "single") {
           // Single invoice, DUE IN 30 DAYS. Reuse an existing invoice (older proposals), else create.
           if (proposal.stripeInvoiceId) {
             const inv = await stripe().invoices.retrieve(proposal.stripeInvoiceId);
@@ -313,7 +321,7 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
         }
 
         if (hostedUrl) {
-          await db().update(proposals).set({ stripeHostedUrl: hostedUrl, updatedAt: new Date() }).where(eq(proposals.id, id));
+          await db().update(proposals).set({ stripeHostedUrl: durableUrl ?? hostedUrl, updatedAt: new Date() }).where(eq(proposals.id, id));
         }
       } catch (payErr) {
         const emsg = payErr instanceof Error ? payErr.message : String(payErr);
@@ -372,45 +380,13 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
                 .where(eq(proposalInstalments.proposalId, id))
             : [];
 
-        // Terms + acceptance from the effective per-proposal content (snapshot -> template ->
-        // defaults), the single source of truth shared with the web page and the /pdf route.
-        const content = await resolveProposalContent(proposal);
-
-        const pdfBuffer = await generateAgreementPdf({
-          id: proposal.id,
-          title: proposal.title,
-          type: proposal.type,
-          contactName: resolvedSignerName,
-          contactEmail: proposal.contactEmail,
-          totalAmount: proposal.totalAmount,
-          currency: proposal.currency,
-          serviceDescription: proposal.serviceDescription,
-          paymentStructure: proposal.paymentStructure,
-          billingInterval: proposal.billingInterval,
-          billingIntervalCount: proposal.billingIntervalCount,
-          autoRenew: proposal.autoRenew,
-          listAmount: proposal.listAmount,
-          discountType: proposal.discountType,
-          discountValue: proposal.discountValue,
-          discountScope: proposal.discountScope,
-          startDate: proposal.startDate,
-          // 90-Day Management display fields — without these the emailed signed PDF would show the
-          // monthly figure / "one month" instead of the 90-day total, contradicting the web page.
-          managementOption: proposal.managementOption,
-          autoRebillMode: proposal.autoRebillMode,
-          firstPaymentSplit: proposal.firstPaymentSplit as Array<{ amount: number; offsetDays?: number }> | null,
-          contractStartAt: proposal.contractStartAt,
-          scheduleSnapshot: proposal.scheduleSnapshot,
-          endDate: proposal.endDate,
-          signedAt: new Date(),
-          instalments: allInstalments,
-          agreementTerms: content.terms,
-          acceptance: content.acceptance,
-          deliverables: proposal.deliverables,
-          scopeIntro: content.scopeIntro,
-          serviceLabel: content.serviceLabel,
-          signatureData: signature,
-        });
+        const pdfBuffer = await generateAgreementPdf(
+          await proposalPdfInput(proposal, allInstalments, {
+            contactName: resolvedSignerName,
+            signedAt: new Date(),
+            signatureData: signature,
+          }),
+        );
 
         await sendSignedAgreementEmail(
           {

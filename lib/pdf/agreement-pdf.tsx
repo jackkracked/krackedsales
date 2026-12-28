@@ -9,7 +9,7 @@ import {
   StyleSheet,
 } from "@react-pdf/renderer";
 import { format } from "date-fns";
-import { priceSuffix, discountInfo, discountSentence, clientSentence, fullTermTotal, termMultiplier, managementSchedule, billingAnchor, fmtDay, type BillingTerms } from "@/lib/proposals/billing";
+import { priceSuffix, discountInfo, discountSentence, clientSentence, fullTermTotal, termMultiplier, managementSchedule, billingAnchor, isRetainer, paymentMethodLabel, deliverablePeriod, fmtDay, type BillingTerms } from "@/lib/proposals/billing";
 import type { Deliverables, DeliverableGroup } from "@/lib/proposals/content";
 
 const LOGO_PATH = path.join(process.cwd(), "public", "kracked-logo.png");
@@ -46,6 +46,7 @@ export interface ProposalForPdf {
   startDate: Date | string | null;
   // 90-Day Management billing display fields.
   managementOption?: string | null;
+  termPayments?: number | null;
   autoRebillMode?: string | null;
   firstPaymentSplit?: Array<{ amount: number; offsetDays?: number }> | null;
   contractStartAt?: Date | string | null;
@@ -367,7 +368,8 @@ function hasDeliverableItems(d?: Deliverables | null): d is Deliverables {
   return !!d && Array.isArray(d.items) && d.items.length > 0;
 }
 
-function DeliverablesSection({ deliverables }: { deliverables: Deliverables }) {
+function DeliverablesSection({ deliverables, period }: { deliverables: Deliverables; period?: string | null }) {
+  const suffix = period ? ` ${period}` : "";
   const emails = deliverables.emails ?? 0;
   const popUps = deliverables.popUps ?? 0;
   const hasCounts = emails > 0 || popUps > 0;
@@ -390,7 +392,7 @@ function DeliverablesSection({ deliverables }: { deliverables: Deliverables }) {
             <View style={s.dlvCountStat}>
               <Text style={s.dlvCountValue}>{emails}</Text>
               <Text style={s.dlvCountLabel}>
-                {emails === 1 ? "Email campaign / flow" : "Email campaigns + flows"}
+                {emails === 1 ? "Email campaign / flow" : "Email campaigns + flows"}{suffix}
               </Text>
             </View>
           )}
@@ -398,7 +400,7 @@ function DeliverablesSection({ deliverables }: { deliverables: Deliverables }) {
             <View style={s.dlvCountStat}>
               <Text style={s.dlvCountValue}>{popUps}</Text>
               <Text style={s.dlvCountLabel}>
-                {popUps === 1 ? "Pop-up redesign" : "Pop-up redesigns"}
+                {popUps === 1 ? "Pop-up redesign" : "Pop-up redesigns"}{suffix}
               </Text>
             </View>
           )}
@@ -448,7 +450,7 @@ function PricingSection({ proposal }: { proposal: ProposalForPdf }) {
   // MM/DD/YYYY, so the same proposal could print a different day here than in the schedule
   // above, and "08/10/2026" reads as 8 October to anyone outside the US. Same anchor as the
   // sentence and the schedule.
-  const invoiceDate = fmtDay(billingAnchor(terms)) ?? fmtDay(new Date()) ?? "";
+  const invoiceDate = fmtDay(billingAnchor(terms)) ?? (isRetainer(terms) ? "On signing" : fmtDay(new Date()) ?? "");
 
   return (
     <View>
@@ -518,7 +520,7 @@ function PricingSection({ proposal }: { proposal: ProposalForPdf }) {
         </View>
         <View style={s.tableRow}>
           <Text style={s.tableCell}>{invoiceDate}</Text>
-          <Text style={s.tableCell}>Invoice via Stripe</Text>
+          <Text style={s.tableCell}>{paymentMethodLabel(terms, "Invoice via Stripe")}</Text>
         </View>
       </View>
     </View>
@@ -594,7 +596,7 @@ export function AgreementPdf({ proposal }: { proposal: ProposalForPdf }) {
             supplementing the scope prose (e.g. package proposals). */}
         {hasDeliverableItems(proposal.deliverables) && (
           <View style={{ paddingLeft: 10, marginBottom: 6 }}>
-            <DeliverablesSection deliverables={proposal.deliverables} />
+            <DeliverablesSection deliverables={proposal.deliverables} period={deliverablePeriod(proposal as BillingTerms)} />
           </View>
         )}
 

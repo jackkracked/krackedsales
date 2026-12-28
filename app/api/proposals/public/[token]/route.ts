@@ -3,6 +3,7 @@ import { db } from "@/lib/db";
 import { proposals, proposalInstalments } from "@/lib/db/schema";
 import { eq } from "drizzle-orm";
 import { logProposalEvent } from "@/lib/proposals/track";
+import { isRetainerRow, retainerPayUrl } from "@/lib/proposals/retainer-fulfillment";
 import { resolveProposalContent } from "@/lib/proposals/templates";
 
 export const dynamic = "force-dynamic";
@@ -32,7 +33,12 @@ export async function GET(req: NextRequest, { params }: { params: Promise<{ toke
 
     // Return status info for non-sent proposals (unless preview mode)
     if (proposal.status !== "sent" && !preview) {
-      return NextResponse.json({ status: proposal.status, title: proposal.title });
+      const awaitingPayment = proposal.status === "signed" && isRetainerRow(proposal) && !proposal.stripeSubscriptionId;
+      return NextResponse.json({
+        status: proposal.status,
+        title: proposal.title,
+        ...(awaitingPayment ? { payUrl: retainerPayUrl("", token) } : {}),
+      });
     }
 
     // Fetch instalments if applicable (regular or deposit)
@@ -71,6 +77,7 @@ export async function GET(req: NextRequest, { params }: { params: Promise<{ toke
         startDate: proposal.startDate,
         // 90-Day Management billing display fields (drive the full-term total + schedule wording).
         managementOption: proposal.managementOption,
+        termPayments: proposal.termPayments,
         autoRebillMode: proposal.autoRebillMode,
         firstPaymentSplit: proposal.firstPaymentSplit,
         contractStartAt: proposal.contractStartAt,

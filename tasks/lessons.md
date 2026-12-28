@@ -525,3 +525,12 @@ Store only what actually differs from the default, and the default stays live.
 - I inferred "the sheet files by call date" from one row (Archetype), then one row (Tyler Kreuzer)
   seemed to contradict it. Matching all 15 August rows to appointments settled it (12/15 exact call
   dates) and exposed two rule bugs (follow-ups suggested as bookings; Gage books for Kelsey's leads).
+
+## 2026-12-29: matching a payment to a deal by customer and amount is a guess
+- Two reviewers independently found ways a $1,500 payment could mark a DIFFERENT $1,500 proposal paid.
+- **Rule:** new billing flows carry `proposal_id` and a `billing_kind` in Stripe metadata and are excluded
+  from the amount fallback. If metadata names a deal we cannot find, alert and stop; never fall through.
+
+## 2026-12-29: Stripe Checkout defaults can change the deal
+- Adaptive Pricing offered the client Thai baht at a floating rate, and Link re-added bank payments to a
+  "card only" session. **Rule:** open the real Checkout page and look at it before shipping a billing flow.

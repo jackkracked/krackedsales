@@ -29,7 +29,9 @@ export interface BillingTerms {
   // 90-Day Management model. `totalAmount` for these is the MONTHLY figure; the engine
   // charges monthly × 3 for the term (createUpfrontCheckout / the spread cron). These fields
   // let the DISPLAY show the true 90-day figures without ever changing what Stripe charges.
-  managementOption?: string | null; // "upfront" | "spread" (absent = legacy monthly retainer)
+  managementOption?: string | null; // "upfront" | "spread" | "retainer" (absent = legacy monthly retainer)
+  // "retainer" only: how many payments before billing stops. null = runs until cancelled.
+  termPayments?: number | null;
   autoRebillMode?: string | null; // "none" | "monthly" | "full90"
   // Stored as jsonb (untyped at the DB layer) — narrowed at runtime in managementSchedule.
   // Shape when present: Array<{ amount: number; offsetDays?: number }>.
@@ -44,6 +46,7 @@ export type BillingModel =
   | "monthly_recurring" // management subscription billed monthly
   | "recurring" // management subscription billed every N months / yearly
   | "one_time_term" // management paid in full, covers N months, no renewal
+  | "fixed_payments" // retainer billed a set number of times, then stops
   | "single" // project one-off
   | "instalment"; // project split into instalments
 
@@ -91,6 +94,9 @@ export function addPeriod(date: Date, interval: string | null | undefined, count
 
 export function billingModel(p: BillingTerms): BillingModel {
   const isManagement = p.type === "management";
+  if (isRetainer(p) && p.termPayments != null) {
+    return p.termPayments === 1 ? "one_time_term" : "fixed_payments";
+  }
   if (isManagement) {
     // Paid-in-full term = auto-renew OFF. It's now modelled in Stripe as a
     // self-cancelling subscription (so it still counts toward management clients/MRR),
@@ -122,6 +128,40 @@ export function isNinetyDay(p: BillingTerms): boolean {
   return p.type === "management" && (p.managementOption === "upfront" || p.managementOption === "spread");
 }
 
+/** True for the custom retainer: month to month by default, or any cadence, ending never or after a
+ *  set number of payments. `totalAmount` is the price of ONE payment. Marked explicitly, so a legacy
+ *  retainer (managementOption null) keeps the wording its client was already shown. */
+export function isRetainer(p: BillingTerms): boolean {
+  return p.type === "management" && p.managementOption === "retainer";
+}
+
+/** The standard month-to-month retainer: monthly, no end date. */
+export function isMonthToMonth(p: BillingTerms): boolean {
+  return isRetainer(p) && p.termPayments == null && periodPhrase(p.billingInterval, p.billingIntervalCount) === "month";
+}
+
+/** "monthly" | "weekly" | "yearly" | "every 3 months" */
+export function cadencePhrase(interval: string | null | undefined, count: number | null | undefined): string {
+  const phrase = periodPhrase(interval, count);
+  const single: Record<string, string> = { day: "daily", week: "weekly", month: "monthly", year: "yearly" };
+  return single[phrase] ?? `every ${phrase}`;
+}
+
+/** The period a retainer's deliverables cover, as printed beside the counts. null for every other
+ *  deal, whose counts carry no period. */
+export function deliverablePeriod(p: BillingTerms): string | null {
+  if (!isRetainer(p)) return null;
+  const phrase = periodPhrase(p.billingInterval, p.billingIntervalCount);
+  return p.termPayments === 1 ? `over ${phrase === "month" || phrase === "week" || phrase === "year" ? `one ${phrase}` : phrase}` : `per ${phrase}`;
+}
+
+/** What the client pays at signup, which is what a receipt must say. */
+export function signupCharge(p: BillingTerms): number {
+  if (isRetainer(p)) return Math.round((p.totalAmount - firstPaymentDiscount(p)) * 100) / 100;
+  if (isNinetyDay(p) && p.managementOption === "upfront") return fullTermTotal(p);
+  return p.totalAmount;
+}
+
 /** Multiply a monthly figure by this to display the full 90-day figure. 1 for everything
  *  else, so non-90-day proposals are untouched. */
 export function termMultiplier(p: BillingTerms): number {
@@ -136,6 +176,8 @@ export function fullTermTotal(p: BillingTerms): number {
   // than multiplied through it. With a recurring discount there is nothing to subtract — it is
   // already inside totalAmount and therefore already in every month.
   // Kamil Broz, $1,000/mo with $250 off: recurring = $2,250, first_payment = $2,750.
+  // A retainer leads with the price of one payment, which a one-off discount does not change.
+  if (isRetainer(p)) return p.totalAmount;
   const gross = p.totalAmount * termMultiplier(p);
   return Math.round((gross - firstPaymentDiscount(p)) * 100) / 100;
 }
@@ -149,6 +191,10 @@ export function priceSuffix(p: BillingTerms): string {
       return "/mo";
     case "recurring":
       return ` / ${periodPhrase(p.billingInterval, p.billingIntervalCount)}`;
+    case "fixed_payments": {
+      const phrase = periodPhrase(p.billingInterval, p.billingIntervalCount);
+      return phrase === "month" ? "/mo" : ` / ${phrase}`;
+    }
     default:
       // one_time_term / single / instalment: the period is conveyed in the sentence, not the price.
       return "";
@@ -179,7 +225,8 @@ export const SPREAD_CADENCE_DAYS = 30;
  * dates are anchored to it, and showing the originally-quoted date would be a lie.
  */
 export function billingAnchor(p: BillingTerms): Date | null {
-  const raw = p.contractStartAt ?? p.startDate ?? null;
+  // A retainer starts when the client signs and pays, so before that there is no date to print.
+  const raw = p.contractStartAt ?? (isRetainer(p) ? null : p.startDate) ?? null;
   if (!raw) return null;
   const d = new Date(raw);
   return Number.isNaN(d.getTime()) ? null : d;
@@ -284,6 +331,9 @@ export function spreadTermDays(p: BillingTerms): number {
  * `fmt` formats an amount in the proposal currency. Returns null when there is no discount.
  */
 export function discountSentence(p: BillingTerms, fmt: (n: number) => string): string | null {
+  if (isRetainer(p) && firstPaymentDiscount(p) > 0) {
+    return `A discount of ${fmt(firstPaymentDiscount(p))} has been applied to your first payment. All later payments are charged in full.`;
+  }
   const d = discountInfo(p);
   if (!d) return null;
   if (firstPaymentDiscount(p) > 0) {
@@ -344,6 +394,9 @@ export function firstPaymentDiscount(p: BillingTerms): number {
 export function discountInfo(p: BillingTerms): DiscountInfo | null {
   const mult = termMultiplier(p);
   const oneOff = firstPaymentDiscount(p);
+  // A retainer's headline is its ongoing price, so there is nothing to strike through: the one-off
+  // discount is explained by discountSentence() and the first payment in clientSentence().
+  if (oneOff > 0 && isRetainer(p)) return null;
   if (oneOff > 0) {
     const list = Math.round(p.totalAmount * mult * 100) / 100;
     if (!(list > 0)) return null;
@@ -413,6 +466,8 @@ export function clientSentence(p: BillingTerms): string {
     return `${base}${afterSpread}`;
   }
 
+  if (isRetainer(p)) return retainerSentence(p);
+
   const model = billingModel(p);
   switch (model) {
     case "monthly_recurring":
@@ -433,12 +488,40 @@ export function clientSentence(p: BillingTerms): string {
   }
 }
 
+/** The retainer's sentence. Says what is charged at signup, what follows, and how it ends. */
+function retainerSentence(p: BillingTerms): string {
+  const money = (n: number) => fmtMoney(n, p.currency);
+  const phrase = periodPhrase(p.billingInterval, p.billingIntervalCount);
+  const started = fmtDay(billingAnchor(p));
+  const taken = started ? `was taken on ${started}` : "is taken when you sign";
+  const first = signupCharge(p);
+  const discounted = first !== p.totalAmount;
+
+  if (p.termPayments === 1) {
+    return `One payment of ${money(first)} covering ${phrase === "month" || phrase === "week" || phrase === "year" ? `one ${phrase}` : phrase}. It ${taken}. No further charges.`;
+  }
+  const opening = `Your first payment${discounted ? ` of ${money(first)}` : ""} ${taken}`;
+  const then = phrase === "month" ? "on the same date each month" : `every ${phrase}`;
+  if (p.termPayments != null) {
+    const total = Math.round((p.totalAmount * (p.termPayments - 1) + first) * 100) / 100;
+    return `${p.termPayments} payments, ${money(total)} in total. ${opening}, then ${money(p.totalAmount)} ${then}. Billing ends after the final payment and does not renew.`;
+  }
+  return `Billed ${cadencePhrase(p.billingInterval, p.billingIntervalCount)} with no end date. ${opening}, then ${discounted ? `${money(p.totalAmount)} ` : ""}${then} until you cancel with 30 days' written notice.`;
+}
+
+/** How the client pays, as printed in the agreement. A retainer is always charged automatically. */
+export function paymentMethodLabel(p: BillingTerms, otherwise: string): string {
+  return isRetainer(p) ? (p.termPayments === 1 ? "Card, via Stripe" : "Card, charged automatically via Stripe") : otherwise;
+}
+
 /** Short label for the headline amount block, e.g. "Monthly Retainer". */
 export function amountBlockLabel(p: BillingTerms): string {
   if (isNinetyDay(p)) return "90-Day Retainer";
   const model = billingModel(p);
   if (model === "monthly_recurring") return "Monthly Retainer";
   if (model === "recurring") return "Retainer";
+  if (model === "fixed_payments") return `Retainer · ${p.termPayments} payments`;
+  if (model === "one_time_term" && isRetainer(p)) return "Retainer";
   if (model === "one_time_term") return `Retainer · ${periodPhrase(p.billingInterval, p.billingIntervalCount)} term`;
   return "Project Investment";
 }

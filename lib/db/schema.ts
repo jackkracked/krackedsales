@@ -721,7 +721,9 @@ export const proposals = pgTable("proposals", {
   lostReason: text("lost_reason"),
   lostBy: text("lost_by"), // user name who marked it lost
   // ─── 90-Day Management (migration 0040) — all nullable/defaulted; null => legacy behaviour ───
-  managementOption: text("management_option"),          // 'upfront' | 'spread'
+  managementOption: text("management_option"),          // 'upfront' | 'spread' | 'retainer' (null => legacy)
+  /** 'retainer' only (0066): payments before billing stops. NULL = runs until cancelled. */
+  termPayments: integer("term_payments"),
   autoRebillMode: text("auto_rebill_mode"),             // 'none' | 'monthly' | 'full90' (null => none)
   stripePaymentMethodId: text("stripe_payment_method_id"),
   firstMonthComplete: boolean("first_month_complete").default(false),

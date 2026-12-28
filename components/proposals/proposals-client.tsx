@@ -42,6 +42,8 @@ interface Proposal {
   totalAmount: number;
   currency: string;
   paymentStructure: string;
+  managementOption?: string | null;
+  termPayments?: number | null;
   hasDeposit: boolean;
   depositTotal: number | null;
   depositsPaidTotal: number;
@@ -374,7 +376,9 @@ export function ProposalsClient() {
     active: allProposals.filter((p) => p.status === "active").length,
     // A completed 90-day term is collected in full, so it belongs with paid, not on its own line.
     paid: allProposals.filter((p) => ["paid", "completed"].includes(p.status)).length,
-    outstanding: allProposals.filter((p) => ["sent", "signed", "partial", "active", "past_due"].includes(p.status)).length,
+    outstanding: allProposals.filter((p) => ["sent", "signed", "partial", "active", "past_due"].includes(p.status)
+      // An open-ended retainer that is paying owes nothing; it would sit in this count for ever.
+      && !(p.status === "active" && p.managementOption === "retainer" && p.termPayments == null)).length,
     overdue: allProposals.filter((p) => p.status === "overdue").length,
     lost: allProposals.filter((p) => p.status === "lost").length,
   };

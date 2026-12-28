@@ -7,6 +7,8 @@ import { dispatchWorkflowEvent } from "@/lib/workflows/triggers";
 import { normalizeDeliverables, normalizeContent } from "@/lib/proposals/normalize";
 import { defaultContentFor } from "@/lib/proposals/content";
 import { moneyFootprint } from "@/lib/proposals/bulk";
+import { hasStripe, stripe } from "@/lib/stripe/client";
+import { closeRetainerCheckout } from "@/lib/proposals/retainer-fulfillment";
 
 export const dynamic = "force-dynamic";
 
@@ -153,8 +155,14 @@ export async function PATCH(req: NextRequest, { params }: { params: Promise<{ id
         // list price must be HIGHER. A first-payment discount leaves the price whole, so list and
         // total are EQUAL by design — testing `la > total` there would silently drop the discount
         // on every edit, which is why this is split rather than a single comparison.
+        // The first payment must still collect something: 100% off once is a $0 invoice, which
+        // Stripe marks paid with no money taken.
+        const oneOff = dt === "percent" ? total * ((dv ?? 0) / 100) : dv ?? 0;
+        if (ds === "first_payment" && dt && dv && total - oneOff < 1) {
+          return NextResponse.json({ error: "The first payment must be at least 1 after the discount." }, { status: 400 });
+        }
         const coherent = ds === "first_payment"
-          ? !!(dv && dv > 0 && la && Math.abs(la - total) < 0.01 && dv < total && dt)
+          ? !!(dv && dv > 0 && la && Math.abs(la - total) < 0.01 && dt)
           : !!(dv && dv > 0 && la && la > total && dt);
         if (coherent) {
           set.listAmount = la; set.discountType = dt; set.discountValue = dv; set.discountScope = ds;
@@ -194,6 +202,8 @@ export async function PATCH(req: NextRequest, { params }: { params: Promise<{ id
 
     // Fire workflow trigger when manually marked as paid
     if (body.status === "paid") {
+      // Settled another way, so the card checkout must not stay open to be paid as well.
+      if (hasStripe()) await closeRetainerCheckout(stripe(), updated).catch((e) => console.error("[PATCH proposal] close checkout:", e));
       dispatchWorkflowEvent("proposal.paid", {
         proposalId: updated.id,
         manuallyMarkedPaid: true,
@@ -229,6 +239,10 @@ export async function DELETE(_req: NextRequest, { params }: { params: Promise<{ 
     if (user.role !== "admin") return NextResponse.json({ error: "Forbidden" }, { status: 403 });
 
     const { id } = await params;
+
+    // A deleted proposal must not leave a payable checkout behind.
+    const [doomed] = await db().select().from(proposals).where(eq(proposals.id, id)).limit(1);
+    if (doomed && hasStripe()) await closeRetainerCheckout(stripe(), doomed).catch((e) => console.error("[DELETE proposal] close checkout:", e));
 
     // proposalInstalments cascade-deletes automatically (FK onDelete: cascade)
     await db().delete(proposals).where(eq(proposals.id, id));

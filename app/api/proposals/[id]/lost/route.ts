@@ -1,15 +1,16 @@
 import { NextRequest, NextResponse } from "next/server";
 import { db } from "@/lib/db";
 import { proposals, proposalInstalments } from "@/lib/db/schema";
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { getSessionUser } from "@/lib/auth/session";
-import Stripe from "stripe";
+import { stripe } from "@/lib/stripe/client";
 import { WON_STATUSES } from "@/lib/proposals/status";
 import { closerIdOf } from "@/lib/proposals/credit";
+import { postToSalesChannel, slackSafe } from "@/lib/proposals/slack-notify";
+import { hasCompletedRetainerCheckout } from "@/lib/proposals/retainer-billing";
+import { closeRetainerCheckout, isRetainerRow } from "@/lib/proposals/retainer-fulfillment";
 
 export const dynamic = "force-dynamic";
-
-const stripe = new Stripe(process.env.STRIPE_SECRET_KEY!);
 
 /**
  * POST /api/proposals/[id]/lost
@@ -71,6 +72,12 @@ export async function POST(
     );
   }
 
+  // If the client paid but the notification was missed, we still show "signed". Marking that lost
+  // would leave a live subscription charging a client nobody is serving.
+  if (isRetainerRow(proposal) && proposal.stripeCustomerId && (await hasCompletedRetainerCheckout(stripe(), proposal.stripeCustomerId, id))) {
+    return NextResponse.json({ error: "This client has already paid in Stripe. Cancel their subscription there first." }, { status: 409 });
+  }
+
   // Void unpaid Stripe invoices
   const voidResults: string[] = [];
 
@@ -95,7 +102,7 @@ export async function POST(
     // Cancel subscription if exists
     if (proposal.stripeSubscriptionId) {
       try {
-        await stripe.subscriptions.cancel(proposal.stripeSubscriptionId);
+        await stripe().subscriptions.cancel(proposal.stripeSubscriptionId);
         voidResults.push(`subscription:${proposal.stripeSubscriptionId}`);
       } catch {
         // Subscription may already be cancelled
@@ -117,8 +124,23 @@ export async function POST(
       lostBy: user.name,
       updatedAt: now,
     })
-    .where(eq(proposals.id, id))
+    // A payment can land while the invoices above are being voided. Never bury it.
+    .where(and(eq(proposals.id, id), eq(proposals.status, proposal.status)))
     .returning();
+  if (!updated) {
+    return NextResponse.json({ error: "This proposal changed while you were marking it lost (it may have just been paid). Refresh and check." }, { status: 409 });
+  }
+
+  // After the status change, so the pay link can no longer reopen what this closes.
+  try {
+    const closed = await closeRetainerCheckout(stripe(), proposal);
+    if (closed > 0) voidResults.push(`checkout:${closed}`);
+  } catch (err) {
+    console.error("[proposals/lost] could not close the open checkout:", err);
+    await postToSalesChannel(
+      `:warning: *${slackSafe(proposal.contactName)}* was marked lost, but their Stripe checkout could not be closed. It can still be paid for up to 24 hours.`,
+    ).catch(() => {});
+  }
 
   return NextResponse.json({
     proposal: updated,
@@ -128,10 +150,10 @@ export async function POST(
 
 async function voidInvoiceIfUnpaid(invoiceId: string, results: string[]) {
   try {
-    const invoice = await stripe.invoices.retrieve(invoiceId);
+    const invoice = await stripe().invoices.retrieve(invoiceId);
     // Only void if open or draft (not paid, void, or uncollectible)
     if (invoice.status === "open" || invoice.status === "draft") {
-      await stripe.invoices.voidInvoice(invoiceId);
+      await stripe().invoices.voidInvoice(invoiceId);
       results.push(`invoice:${invoiceId}`);
     }
   } catch {

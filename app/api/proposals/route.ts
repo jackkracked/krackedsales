@@ -5,7 +5,8 @@ import { eq, desc } from "drizzle-orm";
 import { getSessionUser } from "@/lib/auth/session";
 import crypto from "crypto";
 import { logActivity } from "@/lib/activity/logger";
-import { addPeriod } from "@/lib/proposals/billing";
+import { addPeriod, signupCharge } from "@/lib/proposals/billing";
+import { applyRetainerTerms } from "@/lib/proposals/retainer-terms";
 import { getTemplateSections } from "@/lib/proposals/templates";
 import { normalizeDeliverables } from "@/lib/proposals/normalize";
 import { getProposalCredits } from "@/lib/proposals/credit";
@@ -36,6 +37,7 @@ export async function GET() {
         billingIntervalCount: proposals.billingIntervalCount,
         autoRenew: proposals.autoRenew,
         managementOption: proposals.managementOption,
+        termPayments: proposals.termPayments,
         autoRebillMode: proposals.autoRebillMode,
         firstPaymentSplit: proposals.firstPaymentSplit,
         contractStartAt: proposals.contractStartAt,
@@ -139,6 +141,7 @@ export async function POST(req: NextRequest) {
       discountScope,
       subscriptionStartDate,
       managementOption,
+      termPayments,
       autoRebillMode,
       ccEmails,
       billingEmail,
@@ -168,22 +171,38 @@ export async function POST(req: NextRequest) {
       : [];
     // 90-day management config — only meaningful for management; ignored otherwise.
     const resolvedManagementOption =
-      type === "management" && (managementOption === "upfront" || managementOption === "spread")
+      type === "management" && ["upfront", "spread", "retainer"].includes(managementOption)
         ? managementOption : null;
+    const isRetainerDeal = resolvedManagementOption === "retainer";
+    // Retainer: any week/month/year cadence, ending never (null) or after a set number of payments.
+    let resolvedTermPayments: number | null = null;
+    if (isRetainerDeal) {
+      if (!["week", "month", "year"].includes(billingInterval) || !Number.isInteger(billingIntervalCount) || billingIntervalCount < 1) {
+        return NextResponse.json({ error: "Choose how often this retainer bills." }, { status: 400 });
+      }
+      if (termPayments != null) {
+        if (!Number.isInteger(termPayments) || termPayments < 1 || termPayments > 60) {
+          return NextResponse.json({ error: "The number of payments must be a whole number from 1 to 60." }, { status: 400 });
+        }
+        resolvedTermPayments = termPayments;
+      }
+    }
     const resolvedAutoRebillMode =
-      ["none", "monthly", "full90"].includes(autoRebillMode) ? autoRebillMode : "none";
+      !isRetainerDeal && ["none", "monthly", "full90"].includes(autoRebillMode) ? autoRebillMode : "none";
 
     // ── Billing-model guardrail (Gate 6: never persist an inconsistent state) ──
     // Management: auto-renew ON => recurring subscription; OFF => paid-in-full single charge.
     // Projects are always one-off (single/instalment) and auto-renew does not apply.
     const isManagement = type === "management";
-    const resolvedAutoRenew = isManagement ? autoRenew !== false : false;
+    const resolvedAutoRenew = isRetainerDeal
+      ? resolvedTermPayments == null
+      : isManagement ? autoRenew !== false : false;
     // Management is ALWAYS a Stripe subscription. Auto-renew OFF becomes a
     // self-cancelling subscription (one charge, cancels at term end) so it still
     // counts toward Management Clients / MRR, normalized to the monthly run-rate.
     const resolvedPaymentStructure = isManagement ? "subscription" : paymentStructure;
     // Deposits only make sense for a recurring (auto-renew ON) subscription.
-    const resolvedHasDeposit = isManagement && resolvedAutoRenew ? hasDeposit ?? false : false;
+    const resolvedHasDeposit = isManagement && !isRetainerDeal && resolvedAutoRenew ? hasDeposit ?? false : false;
 
     // Stripe caps a subscription's billing period at one year. A management term longer
     // than that can't be one billing period (recurring OR pay-in-full), so reject it here
@@ -212,8 +231,12 @@ export async function POST(req: NextRequest) {
     // "first_payment" means the discount comes off ONCE, so the recurring price stays whole and
     // the discount is carried separately (see migration 0051). Subtracting it here as well would
     // charge it on every payment — the exact bug this scope exists to prevent.
+    // With a single payment there is no "later" price to protect, so once-off and recurring are the
+    // same money; storing it as recurring keeps the headline equal to what is charged.
     const resolvedScope: "recurring" | "first_payment" | "total" =
-      discountScope === "first_payment" || discountScope === "total" ? discountScope : "recurring";
+      isRetainerDeal && (resolvedTermPayments === 1 || discountScope !== "first_payment")
+        ? "recurring"
+        : discountScope === "first_payment" || discountScope === "total" ? discountScope : "recurring";
     let billed: number;
     if (hasDiscount && resolvedScope !== "first_payment") {
       const rawDiscount = discountType === "fixed" ? discountValue : listAmount * (discountValue / 100);
@@ -225,8 +248,16 @@ export async function POST(req: NextRequest) {
     } else {
       billed = Math.round((Number(totalAmount) || 0) * 100) / 100;
     }
-    if (!(billed > 0)) {
-      return NextResponse.json({ error: "Billed amount must be greater than zero" }, { status: 400 });
+    if (!(billed > 0) || !Number.isFinite(billed) || (isRetainerDeal && billed > 1_000_000)) {
+      return NextResponse.json({ error: "Enter a valid price." }, { status: 400 });
+    }
+
+    // Stripe turns a zero first invoice into a deal that looks paid with no money taken.
+    if (isRetainerDeal && hasDiscount && discountType !== "percent" && discountType !== "fixed") {
+      return NextResponse.json({ error: "Choose a percentage or a fixed discount." }, { status: 400 });
+    }
+    if (isRetainerDeal && !(signupCharge({ type, paymentStructure: "subscription", managementOption: "retainer", totalAmount: billed, currency, discountScope: hasDiscount ? resolvedScope : null, discountType, discountValue }) >= 1)) {
+      return NextResponse.json({ error: "The first payment must be at least 1 after the discount." }, { status: 400 });
     }
 
     // Payment schedules must reconcile to the billed total — enforced server-side, not just in the UI.
@@ -286,7 +317,9 @@ export async function POST(req: NextRequest) {
     // For a fixed-term (auto-renew OFF) management proposal, derive the term end date.
     const startDt = startDate ? new Date(startDate + "T12:00:00.000Z") : new Date();
     const resolvedEndDate =
-      isManagement && !resolvedAutoRenew && billingIntervalCount
+      isRetainerDeal
+        ? null // set from Stripe once the first payment starts the term
+        : isManagement && !resolvedAutoRenew && billingIntervalCount
         ? addPeriod(startDt, billingInterval ?? "month", billingIntervalCount)
         : endDate
         ? new Date(endDate + "T12:00:00.000Z")
@@ -304,7 +337,15 @@ export async function POST(req: NextRequest) {
 
     // Snapshot the active template copy onto the proposal now, so later template edits never alter
     // this proposal. Structured deliverables are validated from the builder payload.
-    const contentSnapshot = await getTemplateSections(type === "project" ? "project" : "management");
+    const template = await getTemplateSections(type === "project" ? "project" : "management");
+    const contentSnapshot = {
+      ...template,
+      terms: applyRetainerTerms(template.terms, {
+        type, paymentStructure: resolvedPaymentStructure, totalAmount: billed, currency,
+        managementOption: resolvedManagementOption, termPayments: resolvedTermPayments,
+        billingInterval, billingIntervalCount,
+      }),
+    };
     const cleanDeliverables = normalizeDeliverables(deliverables);
 
     // Save proposal to DB — Stripe is handled at send time
@@ -334,13 +375,14 @@ export async function POST(req: NextRequest) {
         startDate: startDate ? new Date(startDate + "T12:00:00.000Z") : todayNoon,
         // Rep-chosen date the recurring subscription's first charge lands. Null = legacy
         // behaviour (first charge one billing cycle after start, i.e. deposit covers cycle 1).
-        subscriptionStartDate: subscriptionStartDate ? new Date(subscriptionStartDate + "T12:00:00.000Z") : null,
+        subscriptionStartDate: subscriptionStartDate && !isRetainerDeal ? new Date(subscriptionStartDate + "T12:00:00.000Z") : null,
         endDate: resolvedEndDate,
         expiresAt,
         hasDeposit: resolvedHasDeposit,
         depositTotal: resolvedHasDeposit ? depositSum : null,
         // 90-day management config + recipients (billing engine consumes these at sign; stored now).
         managementOption: resolvedManagementOption,
+        termPayments: resolvedTermPayments,
         autoRebillMode: resolvedAutoRebillMode,
         firstPaymentSplit: resolvedFirstPaymentSplit,
         ccEmails: cleanCc.length ? cleanCc : null,

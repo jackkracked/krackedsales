@@ -6,6 +6,8 @@ import { getSessionUser } from "@/lib/auth/session";
 import { stripe, hasStripe } from "@/lib/stripe/client";
 import { settleDeposits } from "@/lib/proposals/deposit-billing";
 
+import { RETAINER_KIND } from "@/lib/proposals/retainer-billing";
+
 export const dynamic = "force-dynamic";
 
 export async function POST() {
@@ -141,6 +143,9 @@ export async function POST() {
       for (const sub of page.data) {
         const meta = sub.metadata ?? {};
         const proposalId = meta.proposal_id ?? null;
+        // Retainers are recorded by their own flow, which also sends the receipt and sets any end
+        // date. Stamping one here first would make that flow think it was already done.
+        if (meta.billing_kind === RETAINER_KIND) continue;
 
         const paidAt = new Date(sub.created * 1000);
 

@@ -1,9 +1,10 @@
 import { NextRequest, NextResponse } from "next/server";
 import { db } from "@/lib/db";
 import { proposals, localStripeInvoices } from "@/lib/db/schema";
-import { and, eq, isNotNull, gt } from "drizzle-orm";
+import { and, eq, isNotNull, isNull, gt, ne, or } from "drizzle-orm";
 import { hasStripe, stripe } from "@/lib/stripe/client";
 import { MONTHS_IN_TERM } from "@/lib/proposals/ninety-day-billing";
+import { sweepRetainers } from "@/lib/proposals/retainer-fulfillment";
 
 export const dynamic = "force-dynamic";
 export const maxDuration = 60;
@@ -43,6 +44,9 @@ async function reconcile(req: NextRequest) {
       and(
         eq(proposals.type, "management"),
         eq(proposals.autoRenew, false),
+        // Custom retainers have their own sweep below. cancel_at_period_end here would cut a
+        // six-payment term down to one.
+        or(isNull(proposals.managementOption), ne(proposals.managementOption, "retainer")),
         isNotNull(proposals.stripeSubscriptionId),
       ),
     );
@@ -150,7 +154,9 @@ async function reconcile(req: NextRequest) {
     }
   }
 
-  return NextResponse.json({ ok: true, dryRun, checked: rows.length, fixed, skippedSpread, completedTerms, errors });
+  const retainers = await sweepRetainers(stripe(), dryRun);
+
+  return NextResponse.json({ ok: true, dryRun, checked: rows.length, fixed, skippedSpread, completedTerms, errors, retainers });
 }
 
 export async function GET(req: NextRequest) {
